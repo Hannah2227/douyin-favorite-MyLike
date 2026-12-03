@@ -27,6 +27,7 @@ import { CommentsPanel } from './CommentsPanel'
 import { MediaCaption, SeekBar, SpeedMenu, WorkLinkDialog } from './PlayerControls'
 import { PreparedVideo } from './PreparedVideo'
 import { GalleryPhoto } from './GalleryPhoto'
+import { GALLERY_PRELOAD_LIMIT } from './gallery-warmup'
 import './player.css'
 import { usePlayerShortcuts } from './usePlayerShortcuts'
 import { keyLabel, type ShortcutAction } from '../../shared/preferences'
@@ -149,10 +150,20 @@ export function Player({
     slide = media?.images[image],
     source = gallery ? slide?.liveUrl : media?.videos[candidate]
   const showPhoto = !source || !liveFrame ? decodedPhoto : liveStill && decodedPhoto === image ? image : null
-  const warmPhoto =
-    ready && media?.images.length && (image + 1 < media.images.length || !preferences.continuous)
-      ? (image + 1) % media.images.length
-      : null
+  const photoCount = media?.images.length ?? 0
+  const reserveNextGallery = playback.view?.reserveNextGalleryPhoto ? 1 : 0
+  const aheadCount =
+    ready || decodedPhoto !== null
+      ? Math.max(
+          0,
+          Math.min(
+            GALLERY_PRELOAD_LIMIT - reserveNextGallery,
+            preferences.continuous ? photoCount - image - 1 : photoCount - 1
+          )
+        )
+      : 0
+  const warmPhotos = Array.from({ length: aheadCount }, (_, offset) => (image + offset + 1) % photoCount)
+  const preparedPhoto = playback.view?.preparedPhoto
   const position = (): PlaybackPosition => {
     if (!media) return queue.position
     return {
@@ -632,7 +643,7 @@ export function Player({
             />
           )}
           {gallery &&
-            [...new Set([image, warmPhoto, decodedPhoto])].map((index) => {
+            [...new Set([image, ...warmPhotos, decodedPhoto])].map((index) => {
               if (index === null) return null
               const photo = media?.images[index]
               if (!photo) return null
@@ -640,6 +651,11 @@ export function Player({
                 <GalleryPhoto
                   key={`${index}:${photo.url}`}
                   url={photo.url}
+                  prepared={
+                    index === queue.position.slide && preparedPhoto?.url === photo.url
+                      ? preparedPhoto
+                      : undefined
+                  }
                   label={photo.liveUrl ? `实况第 ${index + 1} 张静态照片` : `图集第 ${index + 1} 张`}
                   visible={showPhoto === index}
                   live={!!source && (index === image || index === decodedPhoto)}

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Media, PlaybackPosition, QueueCreate, QueueState } from '../../shared/contracts'
 import { call, CommandError } from './api'
 import { VideoWarmup } from './video-warmup'
+import { GalleryWarmup, type PreparedPhoto } from './gallery-warmup'
 
 const key = (queue: QueueState) => `${queue.accountId}:${queue.queueId}:${queue.revision}`
 type View = {
@@ -10,6 +11,8 @@ type View = {
   error: string
   unavailable?: boolean
   prepared?: HTMLVideoElement
+  preparedPhoto?: PreparedPhoto
+  reserveNextGalleryPhoto?: boolean
   viewer?: Partial<Pick<Media, 'liked' | 'collected'>>
 }
 type Cache = { queueId: string; expires: number; media?: Media; promise?: Promise<Media> }
@@ -25,6 +28,12 @@ export function usePlayback(
   const activeIntent = useRef(0)
   const warmup = useRef<VideoWarmup | null>(null)
   if (!warmup.current) warmup.current = new VideoWarmup()
+  const galleryWarmup = useRef<GalleryWarmup | null>(null)
+  if (!galleryWarmup.current) galleryWarmup.current = new GalleryWarmup()
+  const clearWarmups = () => {
+    warmup.current?.clear()
+    galleryWarmup.current?.clear()
+  }
   const wheelAt = useRef(0)
   const position = useRef<{ key: string; value: PlaybackPosition } | null>(null),
     reader = useRef<{ key: string; read: () => PlaybackPosition; suspend: () => void } | null>(null)
@@ -93,8 +102,8 @@ export function usePlayback(
     setView(null)
     reader.current = null
     cache.current.clear()
-    warmup.current?.clear()
-    return () => warmup.current?.clear()
+    clearWarmups()
+    return clearWarmups
   }, [accountId])
   const getMedia = (queue: QueueState, workId: string): Promise<Media> => {
     const cacheKey = `${queue.accountId}:${workId}`,
@@ -155,23 +164,36 @@ export function usePlayback(
         media.work.mediaType === 'video' && media.videos[0]
           ? warmup.current!.take(media.videos[0])
           : undefined
-      if (media.work.mediaType !== 'video') warmup.current!.clear()
-      set({ queue, media, error: '', prepared })
-      if (queue.next && !queue.completed)
-        void getMedia(queue, queue.next.id)
-          .then((next) => {
-            if (seq === intent.current && next.work.mediaType === 'video' && next.videos[0])
-              warmup.current!.prepare(next.videos[0])
-          })
-          .catch(() => {})
+      if (!prepared) warmup.current!.clear()
+      const firstPhoto = media.work.mediaType === 'gallery' && media.images[queue.position.slide]?.url
+      const preparedPhoto = firstPhoto
+        ? galleryWarmup.current!.take(queue.queueId, queue.work.id, firstPhoto)
+        : undefined
+      if (!preparedPhoto) galleryWarmup.current!.clear()
+      const nextWork = queue.completed ? null : queue.next
+      set({ queue, media, error: '', prepared, preparedPhoto, reserveNextGalleryPhoto: !!nextWork })
+      if (nextWork) {
+        const prepareNext = (next: Media | null) => {
+          if (seq !== intent.current) return
+          if (next?.work.mediaType === 'gallery' && next.images[0]) {
+            galleryWarmup.current!.prepare(queue.queueId, next.work.id, next.images[0].url)
+            return
+          }
+          if (next?.work.mediaType === 'video' && next.videos[0]) warmup.current!.prepare(next.videos[0])
+          if (current.current) set({ ...current.current, reserveNextGalleryPhoto: false })
+        }
+        void getMedia(queue, nextWork.id).then(prepareNext, () => prepareNext(null))
+      }
     } catch (error) {
-      if (seq === intent.current)
+      if (seq === intent.current) {
+        clearWarmups()
         set({
           queue,
           media: null,
           error: error instanceof Error ? error.message : '未能取得播放地址。',
           unavailable: error instanceof CommandError && error.code === 'CONTENT_UNAVAILABLE'
         })
+      }
     }
   }
   const start = async (
@@ -180,7 +202,7 @@ export function usePlayback(
     options?: Pick<QueueCreate, 'startWorkId' | 'monthRange'>
   ) => {
     if (!accountId) return
-    warmup.current!.clear()
+    clearWarmups()
     const seq = ++intent.current
     const queue = await call(window.mylike.invoke('queueCreate', { accountId, source, mode, ...options }))
     if (seq === intent.current) await load(queue, seq)
@@ -195,6 +217,7 @@ export function usePlayback(
   const move = async (target: 'next' | 'previous' | number) => {
     const queue = current.current?.queue
     if (!queue) return
+    if (target !== 'next' && target !== queue.index + 1) galleryWarmup.current!.clear()
     const seq = ++intent.current
     try {
       const next = await call(
@@ -259,14 +282,14 @@ export function usePlayback(
     const value = readPosition() ?? currentView.queue.position,
       queue = { ...currentView.queue, position: value }
     cache.current.delete(`${queue.accountId}:${queue.work.id}`)
-    warmup.current!.clear()
+    clearWarmups()
     void load(queue, ++intent.current)
   }
   const exit = async () => {
     const queue = current.current?.queue
     const seq = ++intent.current
     reader.current?.suspend()
-    warmup.current!.clear()
+    clearWarmups()
     await flush()
     if (queue)
       try {

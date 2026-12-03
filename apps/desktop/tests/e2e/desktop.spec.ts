@@ -530,7 +530,11 @@ async function installPlatform(accountId: string, slow?: 'identity' | 'page') {
               },
               ...((globalThis as any).__mylikeGallery
                 ? {
-                    images: [
+                    images: (globalThis as any).__mylikeGalleryPhotoFiles?.[detailId]?.map(
+                      (file: string) => ({
+                        url_list: ['https://fixture.douyinpic.com/' + file]
+                      })
+                    ) ?? [
                       {
                         url_list: [
                           (globalThis as any).__mylikeMissingPhoto
@@ -2220,18 +2224,26 @@ test('puts search above playback actions, removes decorative copy and returns sm
   }
 })
 
-test('prefetches only the next gallery photo and holds the previous photo until it is decoded', async () => {
-  const { accountId } = await prepareQueue(1, true)
-  await app.evaluate(() => {
-    ;(globalThis as any).__mylikeStaticGallery = true
+test('preloads up to three gallery photos and holds the previous photo until the current one is decoded', async () => {
+  const { accountId, ids } = await prepareQueue(1, true)
+  await app.evaluate((_electron, id) => {
+    ;(globalThis as any).__mylikeGalleryPhotoFiles = { [id]: ['1.svg', '2.svg', '3.svg', '4.svg', '5.svg'] }
     ;(globalThis as any).__mylikeHeldImage = '/2.svg'
-  })
+  }, ids[0]!)
   const preferences = (await invoke('snapshot')).data.playbackPreferences
   await invoke('playbackPreferences', { preferences: { ...preferences, autoplay: false } })
   await page.locator('.work-card').first().click()
   const first = page.getByAltText('图集第 1 张')
   const second = page.getByAltText('图集第 2 张')
+  const imagesRequested = () =>
+    app.evaluate(() =>
+      (((globalThis as any).__mediaRequests ?? []) as string[])
+        .filter((url) => /\/[1-5]\.svg$/.test(url))
+        .map((url) => new URL(url).pathname)
+        .sort()
+    )
   await expect(first).toBeVisible()
+  await expect.poll(imagesRequested).toEqual(['/1.svg', '/2.svg', '/3.svg', '/4.svg'])
   await expect.poll(() => app.evaluate(() => !!(globalThis as any).__mylikeReleaseImage)).toBe(true)
   await page.getByRole('button', { name: '下一张', exact: true }).click()
   await expect(first).toBeVisible()
@@ -2239,9 +2251,76 @@ test('prefetches only the next gallery photo and holds the previous photo until 
   await app.evaluate(() => (globalThis as any).__mylikeReleaseImage())
   await expect(second).toBeVisible()
   await expect(first).toBeHidden()
-  const images = await app.evaluate(() => (globalThis as any).__mediaRequests as string[])
-  expect(images.filter((url) => url.endsWith('/2.svg'))).toHaveLength(1)
+  await expect.poll(imagesRequested).toEqual(['/1.svg', '/2.svg', '/3.svg', '/4.svg', '/5.svg'])
   expect((await invoke('snapshot')).data.playback.accountId).toBe(accountId)
+})
+
+test('decodes and reuses the next gallery opening photo within the shared three-photo budget', async () => {
+  test.setTimeout(testTimeout(60000))
+  const { accountId, ids } = await prepareQueue(3, true)
+  await app.evaluate((_electron, ids) => {
+    ;(globalThis as any).__mylikeGalleryPhotoFiles = Object.fromEntries(
+      ids
+        .toReversed()
+        .map((id, index) => [id, Array.from({ length: 5 }, (_, slide) => `warm-${index}-${slide + 1}.svg`)])
+    )
+  }, ids)
+  const preferences = (await invoke('snapshot')).data.playbackPreferences
+  await invoke('playbackPreferences', { preferences: { ...preferences, autoplay: false } })
+  await page.evaluate(() => {
+    const decode = HTMLImageElement.prototype.decode
+    const prepared = new Map<string, HTMLImageElement>()
+    ;(window as any).__preparedGalleryPhotos = prepared
+    HTMLImageElement.prototype.decode = function () {
+      const result = decode.call(this)
+      if (!this.isConnected && this.src.includes('/warm-')) {
+        const url = this.src
+        void result.then(
+          () => prepared.set(url, this),
+          () => {}
+        )
+      }
+      return result
+    }
+  })
+  await page.locator('.work-card').first().click()
+  const url = (file: string) => `https://fixture.douyinpic.com/${file}.svg`
+  const requests = () =>
+    app.evaluate(() =>
+      (((globalThis as any).__mediaRequests ?? []) as string[]).filter((u) => u.includes('/warm-')).sort()
+    )
+  const prepared = (url: string) =>
+    page.evaluate((url) => {
+      const node = (window as any).__preparedGalleryPhotos.get(url) as HTMLImageElement | undefined
+      return !!node && !node.isConnected && node.getAttribute('src') === url
+    }, url)
+  await expect(page.getByAltText('图集第 1 张')).toBeVisible()
+  const openingPhoto = url('warm-1-1')
+  await expect.poll(() => prepared(openingPhoto)).toBe(true)
+  await expect.poll(requests).toEqual([url('warm-0-1'), url('warm-0-2'), url('warm-0-3'), openingPhoto])
+  await page.getByRole('button', { name: '下一条', exact: true }).click()
+  const current = page.getByAltText('图集第 1 张')
+  await expect(current).toHaveAttribute('src', openingPhoto)
+  await expect(current).toBeVisible()
+  expect(
+    await current.evaluate(
+      (node, url) => node === (window as any).__preparedGalleryPhotos.get(url),
+      openingPhoto
+    )
+  ).toBe(true)
+  expect((await requests()).filter((u) => u === openingPhoto)).toHaveLength(1)
+  expect((await invoke('snapshot')).data.playback).toMatchObject({ accountId, index: 1 })
+  const nextOpening = url('warm-2-1')
+  await expect.poll(() => prepared(nextOpening)).toBe(true)
+  await page.getByRole('button', { name: '返回内容库', exact: true }).click()
+  await expect
+    .poll(() =>
+      page.evaluate(
+        (url) => (window as any).__preparedGalleryPhotos.get(url)?.hasAttribute('src'),
+        nextOpening
+      )
+    )
+    .toBe(false)
 })
 
 test('cycles galleries with live holds and three-second static images, looping music and pinning manual changes', async ({}, info) => {
