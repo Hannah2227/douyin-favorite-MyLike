@@ -123,8 +123,9 @@ test('keeps the old transfer controls and IPC commands retired without changing 
 
 test('exports all local likes for mobile even while the desktop list is filtered', async ({}, testInfo) => {
   await account()
-  await page.getByPlaceholder('搜索标题或作者').fill('受控作品 1')
-  await page.getByPlaceholder('搜索标题或作者').press('Enter')
+  const search = page.getByRole('searchbox', { name: '搜索内容', exact: true })
+  await search.fill('受控作品 1')
+  await search.press('Enter')
   await expect(page.locator('.list-caption')).toContainText('1 条内容')
   const target = testInfo.outputPath('mobile-library.json')
   await app.evaluate(({ dialog }, filePath) => {

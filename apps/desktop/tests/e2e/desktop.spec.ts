@@ -1753,8 +1753,8 @@ test('shows and copies the current local work link from the player', async () =>
   await page.locator('.work-card').first().click()
   await readyVideo(0)
   const trigger = page.getByRole('button', { name: '抖音作品链接', exact: true })
-  await expect(page.locator('.clean-control + button + .favorite-control')).toHaveCount(1)
-  await expect(page.locator('.clean-control + button')).toHaveAccessibleName('抖音作品链接')
+  await expect(page.locator('.local-library-control + button + .favorite-control')).toHaveCount(1)
+  await expect(page.locator('.local-library-control + button')).toHaveAccessibleName('抖音作品链接')
   const dialog = page.getByRole('dialog', { name: '抖音作品链接', exact: true })
   const field = dialog.getByRole('textbox', { name: '抖音链接', exact: true })
   const expectedLink = async () => {
