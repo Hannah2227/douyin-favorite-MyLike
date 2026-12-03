@@ -14,6 +14,7 @@ export type RecoveryOperation =
   | 'self'
   | 'detail'
   | 'unlike'
+  | 'likeAdd'
   | 'favoriteAdd'
   | 'favoriteRemove'
   | 'favoriteFolderAdd'

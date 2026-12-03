@@ -225,13 +225,19 @@ export function parseCommentPage(data: Obj, workId: string, requestedCursor: str
   return { items: [...items.values()], nextCursor }
 }
 
+function viewerFlag(value: unknown): boolean | null {
+  if (value === 1 || value === '1') return true
+  if (value === 0 || value === '0') return false
+  return null
+}
+
 export function parseLikeState(data: Obj, workId: string): boolean {
   assertDetailResponse(data, workId)
   const detail = object(data.aweme_detail)
   if (numericId(detail.aweme_id) !== workId)
     throw new AppError('INVALID_RESPONSE', '核验详情与目标作品不一致。')
-  if (detail.user_digged === 1 || detail.user_digged === '1') return true
-  if (detail.user_digged === 0 || detail.user_digged === '0') return false
+  const liked = viewerFlag(detail.user_digged)
+  if (liked !== null) return liked
   throw new AppError('LIKE_STATE_UNKNOWN', '平台未返回明确的当前点赞状态，请在作品原页核对。')
 }
 export function parseUnlikeResult(data: Obj): void {
@@ -246,14 +252,15 @@ export function parseFavoriteState(
 ): { collected: boolean; work: Work; type: string } {
   assertDetailResponse(data, workId)
   const detail = object(data.aweme_detail)
-  if (![0, 1, '0', '1'].includes(detail.collect_stat))
+  const collected = viewerFlag(detail.collect_stat)
+  if (collected === null)
     throw new AppError(
       'UPSTREAM_CHANGED',
       '平台未返回明确的收藏状态 collect_stat，请重新读取或在原页核对。',
       'payload.favorite_state'
     )
   return {
-    collected: String(detail.collect_stat) === '1',
+    collected,
     work: parseWork(detail),
     type: detail.aweme_type == null ? '0' : numericId(detail.aweme_type)
   }
@@ -421,6 +428,8 @@ export function parseMedia(data: Obj): Media {
   })
   return {
     work: parseWork(value),
+    liked: viewerFlag(value.user_digged),
+    collected: viewerFlag(value.collect_stat),
     videos,
     images,
     music:

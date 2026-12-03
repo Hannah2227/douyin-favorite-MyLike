@@ -12,7 +12,8 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { StorageLocation } from '../../src/main/storage-location'
+import { StorageLocation, StorageUnavailableError } from '../../src/main/storage-location'
+import { Store } from '../../src/main/storage/database'
 
 const temp = realpathSync(tmpdir())
 const roots: string[] = []
@@ -128,4 +129,65 @@ it('retains old files when they change after copying', () => {
   expect(location.warning).toContain('旧目录有残留')
   expect(location.prepare()).toBe(target)
   expect(existsSync(join(anchor, 'mylike.sqlite'))).toBe(true)
+})
+
+function setupRecovery() {
+  const { anchor, executableDirectory, fresh, target } = setup()
+  const original = join(dirname(executableDirectory), '原数据')
+  const locator = join(anchor, 'storage-location.json')
+  const recorded = JSON.stringify({ directory: original })
+  writeFileSync(locator, recorded)
+  const location = new StorageLocation(anchor, executableDirectory, fresh)
+  expect(() => location.prepare()).toThrow(StorageUnavailableError)
+  return { location, original, locator, recorded, target, fresh }
+}
+
+it('switches to an existing profile only after its database opens', async () => {
+  const { location, original, locator, recorded, target } = setupRecovery()
+  const store = new Store(join(target, 'mylike.sqlite'))
+  store.call('createAccount', { id: 'existing', name: '找回的账号' })
+  store.call('close', undefined)
+  const openDatabase = async (file: string) => {
+    expect(readFileSync(locator, 'utf8')).toBe(recorded)
+    const db = new DatabaseSync(file, { readOnly: true })
+    try {
+      expect(db.prepare('SELECT name FROM accounts').get()?.name).toBe('找回的账号')
+    } finally {
+      db.close()
+    }
+  }
+  await location.recover(original, target, false, openDatabase)
+  expect(location.prepare()).toBe(target)
+  expect(existsSync(original)).toBe(false)
+})
+
+it('retains the recorded path when selection is invalid or the new database fails to open', async () => {
+  const { location, original, locator, recorded, target, fresh } = setupRecovery()
+  const file = join(target, 'mylike.sqlite')
+  writeFileSync(file, 'other data')
+  const failOpen = async () => {
+    throw new Error('Database could not start')
+  }
+  await expect(location.recover(original, target, false, failOpen)).rejects.toThrow('无法读取')
+  await expect(location.recover(original, target, true, failOpen)).rejects.toThrow('已有内容')
+  expect(readFileSync(file, 'utf8')).toBe('other data')
+  expect(location.defaultRecoveryDirectory()).toBe(fresh)
+  await expect(location.recover(original, fresh, true, failOpen)).rejects.toThrow('Database could not start')
+  expect(readFileSync(locator, 'utf8')).toBe(recorded)
+  expect(location.defaultRecoveryDirectory()).toBeUndefined()
+})
+
+it('initializes an empty profile beside the installation without replacing the old files', async () => {
+  const { location, original, target, fresh } = setupRecovery()
+  mkdirSync(original)
+  writeFileSync(join(original, '原文件.txt'), 'keep')
+  expect(location.defaultRecoveryDirectory()).toBe(fresh)
+  await location.recover(original, fresh, true, async (file) => {
+    const store = new Store(file)
+    store.call('close', undefined)
+  })
+  expect(location.prepare()).toBe(fresh)
+  expect(readFileSync(join(original, '原文件.txt'), 'utf8')).toBe('keep')
+  expect(existsSync(join(original, 'mylike.sqlite'))).toBe(false)
+  expect(existsSync(join(target, 'mylike.sqlite'))).toBe(false)
 })

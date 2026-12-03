@@ -47,6 +47,7 @@ export const playbackPreferencesSchema = z
     wheelNavigation: z.boolean().default(true),
     pauseOnBlur: z.boolean().default(false),
     confirmUnlike: z.boolean().default(true),
+    confirmLocalRemoval: z.boolean().default(true),
     seekStep: z.number().int().min(1).max(60).default(10),
     shortcuts: z.object(shortcutShape).prefault({})
   })

@@ -39,6 +39,7 @@ const query = {
   limit: 60
 }
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   for (const store of stores.splice(0))
     try {
@@ -249,21 +250,97 @@ describe('SQLite transactions and account ownership', () => {
       live: 0
     })
   })
-  it('ranks up to six stored author names by work count and excludes missing names', () => {
+  it('adds publication date to keyword matches only for valid slash queries', () => {
     const { store } = setup()
+    const november = { ...item('1'), publishedAt: new Date(2024, 10, 30, 23, 59).getTime() / 1000 }
+    const leapDay = { ...item('2'), publishedAt: new Date(2024, 1, 29).getTime() / 1000 }
+    const dateInTitle = { ...item('3'), title: '文案 */11/30、2024/2/30 和 2024/11', publishedAt: 0 }
+    const dateInAuthor = { ...item('4'), author: '作者 */11/30', publishedAt: 0 }
     store.call('savePage', {
       accountId: 'a',
       remoteId: 'remote-a',
       cursor: '0',
       hasMore: false,
-      items: ['B', 'A', 'A', 'C', 'D', 'E', 'F', 'G', '', '   '].map((author, index) => ({
+      items: [november, leapDay, dateInTitle, dateInAuthor]
+    })
+    const ids = (search: string) => store.call('matchingIds', { ...query, search }).sort()
+    expect(ids('2024/11/30')).toEqual(['1'])
+    expect(ids('*/11/30')).toEqual(['1', '3', '4'])
+    expect(ids('2024/*/*')).toEqual(['1', '2'])
+    expect(ids('*/*/29')).toEqual(['2'])
+    expect(ids('*/2/29')).toEqual(['2'])
+    expect(ids('2023/2/29')).toEqual([])
+    expect(ids('2024/2/30')).toEqual(['3'])
+    expect(ids('2024/11')).toEqual(['3'])
+    expect(ids('2024年11月30日')).toEqual([])
+    expect(ids('*/*/*')).toEqual(['1', '2'])
+    store.call('favoriteConfirm', { accountId: 'a', remoteId: 'remote-a', work: november })
+    expect(store.call('query', { ...query, search: '*/11/30', source: 'favorites' }).total).toBe(1)
+  })
+  it('previews up to five past years first and opens the full past date across liked media types', () => {
+    const { store } = setup()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 10, 30, 12))
+    const beforeYear = 2026
+    const pastYears = [2025, 2024, 2023, 2022, 2021]
+    const published = (year: number) => new Date(year, 10, 30).getTime() / 1000
+    const dated = pastYears.map((year, index) => ({
+      ...item(String(index + 1)),
+      publishedAt: published(year)
+    }))
+    const otherVideoThatDay = { ...dated[0]!, id: '6', publishedAt: dated[0]!.publishedAt + 60 }
+    const search = '*/11/30'
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '0',
+      hasMore: false,
+      items: [
+        ...dated,
+        otherVideoThatDay,
+        { ...item('7'), publishedAt: published(beforeYear) },
+        { ...dated[0]!, id: '8', mediaType: 'gallery' },
+        {
+          ...dated[1]!,
+          id: '11',
+          mediaType: 'gallery',
+          isLive: true,
+          publishedAt: dated[1]!.publishedAt + 60
+        },
+        { ...item('9'), title: search, publishedAt: 0 }
+      ]
+    })
+    store.call('favoriteConfirm', { accountId: 'a', remoteId: 'remote-a', work: { ...dated[1]!, id: '10' } })
+    store.call('createAccount', { id: 'b', name: 'B' })
+    const summary = store.call('libraryOverview', { accountId: 'a' }).anniversary
+    expect(summary).toMatchObject({ search, beforeYear })
+    expect(summary.items.map(({ id }) => id)).toEqual(['6', '11', '3', '4', '5'])
+    expect(summary.items[1]).toMatchObject({ mediaType: 'gallery', isLive: true })
+    expect(store.call('libraryOverview', { accountId: 'b' }).anniversary.items).toEqual([])
+    const results = store.call('query', {
+      ...query,
+      search,
+      pastPublicationBeforeYear: beforeYear
+    })
+    expect(results.items.map(({ id }) => id)).toEqual(['6', '8', '1', '11', '2', '3', '4', '5'])
+  })
+  it('ranks the top 60 stored author names by work count and excludes missing names', () => {
+    const { store } = setup()
+    const names = Array.from({ length: 62 }, (_, i) => `作者 ${String(i + 1).padStart(2, '0')}`)
+    const first = names.at(-1)!
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '0',
+      hasMore: false,
+      items: [...names.toReversed(), first, '', '   '].map((author, index) => ({
         ...item(String(index + 1)),
         author
       }))
     })
     expect(store.call('libraryOverview', { accountId: 'a' }).authors).toEqual([
-      { nickname: 'A', count: 2 },
-      ...['B', 'C', 'D', 'E', 'F'].map((nickname) => ({ nickname, count: 1 }))
+      { nickname: first, count: 2 },
+      ...names.slice(0, 59).map((nickname) => ({ nickname, count: 1 }))
     ])
   })
   it('persists page and cursor together, is idempotent, and survives reopening', () => {
@@ -360,6 +437,10 @@ describe('SQLite transactions and account ownership', () => {
       '2',
       '1'
     ])
+    expect(store.call('libraryOverview', { accountId: 'a' })).toMatchObject({
+      years: [{ year: 2024, count: 3 }],
+      months: [1, 2, 3].map((month) => ({ year: 2024, month, count: 1 }))
+    })
   })
   it('selects the full filtered set and preserves that snapshot while new content arrives; local deletion stays account-scoped', () => {
     const { store, file } = setup(),
@@ -383,7 +464,7 @@ describe('SQLite transactions and account ownership', () => {
     expect(backup.prepare('SELECT count(*) AS n FROM account_items WHERE accountId=?').get('a')?.n).toBe(251)
     backup.close()
   })
-  it('caps favorite selection to the first 1000 visible matches within the chosen folder', () => {
+  it('selects all favorite matches and caps the cancellation targets in list order', () => {
     const { store, file } = setup()
     const items = Array.from({ length: 1305 }, (_, i) => ({
       ...item(String(8000000 + i)),
@@ -420,10 +501,12 @@ describe('SQLite transactions and account ownership', () => {
     const expected = items
       .slice(0, 1205)
       .reverse()
-      .slice(0, 1000)
       .map((work) => work.id)
     for (const sort of ['published', 'collected'] as const)
       expect(store.call('matchingIds', { ...filter, sort })).toEqual(expected)
+    expect(store.call('matchingIds', { ...filter, selectedIds: [...expected].reverse() })).toEqual(
+      expected.slice(0, 100)
+    )
     expect(store.call('matchingIds', { ...filter, search: '旅行' })).toEqual(
       items
         .slice(0, 1205)
@@ -432,22 +515,10 @@ describe('SQLite transactions and account ownership', () => {
         .map((work) => work.id)
     )
     expect(store.call('matchingIds', { ...filter, folderId: '9' })).toHaveLength(100)
-    const inverse = items
-      .slice(0, 1205)
-      .reverse()
-      .slice(1000)
-      .map((work) => work.id)
-    expect(store.call('matchingIds', { ...filter, excludeIds: expected })).toEqual(inverse)
+    expect(store.call('matchingIds', { ...filter, excludeIds: expected })).toEqual([])
     expect(store.call('matchingIds', { ...filter, folderId: '9', excludeIds: expected })).toHaveLength(100)
-    expect(store.call('matchingIds', { ...filter, search: '旅行', excludeIds: expected })).toEqual(
-      items
-        .slice(0, 205)
-        .filter((work) => work.title === '旅行')
-        .reverse()
-        .map((work) => work.id)
-    )
   })
-  it('inverts the whole filtered likes set before applying the 1000 item limit', () => {
+  it('inverts the whole filtered likes set across pages', () => {
     const { store } = setup()
     const items = Array.from({ length: 2205 }, (_, i) => ({
       ...item(String(9000000 + i)),
@@ -466,7 +537,7 @@ describe('SQLite transactions and account ownership', () => {
     })
     const ordered = [...items].reverse().map((work) => work.id)
     const selected = ordered.slice(0, 1000)
-    expect(store.call('matchingIds', { ...query, excludeIds: selected })).toEqual(ordered.slice(1000, 2000))
+    expect(store.call('matchingIds', { ...query, excludeIds: selected })).toEqual(ordered.slice(1000))
     const filtered = items
       .filter((work) => work.title === '旅行')
       .reverse()
@@ -477,6 +548,245 @@ describe('SQLite transactions and account ownership', () => {
     expect(store.call('matchingIds', { ...query, search: '旅行', excludeIds: inverse })).toEqual(excluded)
     expect(store.call('matchingIds', { ...query, accountId: 'b', excludeIds: selected })).toEqual(['9999999'])
     expect(store.call('matchingIds', { ...query, excludeIds: ordered })).toEqual([])
+  })
+  it('shares local folders across accounts and retains works removed from likes', () => {
+    const { store } = setup()
+    const items = Array.from({ length: 105 }, (_, index) => item(String(index + 1)))
+    const ids = items.map(({ id }) => id)
+    store.call('savePage', { accountId: 'a', remoteId: 'remote-a', items, cursor: '0', hasMore: false })
+    store.call('createAccount', { id: 'b', name: 'B' })
+
+    expect(store.call('localFolders', { accountId: 'a' })).toEqual([])
+    expect(() => store.call('localAdd', { accountId: 'a', workIds: ['1'], folderIds: [] })).toThrow(/请选择/)
+    expect(
+      store.call('localAdd', { accountId: 'a', workIds: ids, folderIds: [], newFolder: '回看' })
+    ).toEqual({ count: 105 })
+    const [folder] = store.call('localFolders', { accountId: 'a', workId: '1' })
+    expect(folder).toMatchObject({ title: '回看', included: true })
+    expect(store.call('localStatus', { accountId: 'a', workId: '1' })).toEqual({ inLibrary: true })
+    expect(store.call('localStatus', { accountId: 'b', workId: '1' })).toEqual({ inLibrary: true })
+    store.call('localFolderChange', { accountId: 'a', action: 'create', name: '稍后看' })
+    store.call('localFolderChange', {
+      accountId: 'a',
+      action: 'rename',
+      folderId: folder!.id,
+      name: '已改名'
+    })
+    expect(store.call('localFolders', { accountId: 'b', workId: '1' })).toEqual(
+      expect.arrayContaining([
+        { id: folder!.id, title: '已改名', count: 105, included: true },
+        { id: expect.any(String), title: '稍后看', count: 0, included: false }
+      ])
+    )
+    expect(() =>
+      store.call('localFolderChange', { accountId: 'b', action: 'create', name: '稍后看' })
+    ).toThrow(/同名/)
+
+    const local = { ...query, source: 'local' as const }
+    expect(store.call('query', { ...local, folderId: folder!.id }).total).toBe(105)
+    const later = store.call('localFolders', { accountId: 'a' }).find(({ title }) => title === '稍后看')!
+    expect(() => store.call('localAdd', { accountId: 'b', workIds: ['999'], folderIds: [later.id] })).toThrow(
+      /不在当前账号/
+    )
+    store.call('localAdd', { accountId: 'b', workIds: ['1'], folderIds: [later.id] })
+    expect(store.call('query', { ...local, folderId: later.id }).total).toBe(1)
+    expect(store.call('query', { ...local, folderId: folder!.id }).total).toBe(105)
+
+    expect(() =>
+      store.call('unlikeCreate', { accountId: 'a', id: 'oversize', workIds: ids, mode: 'batch' })
+    ).toThrow(/100 条/)
+    const chosen = store.call('matchingIds', { ...query, selectedIds: ids })
+    expect(chosen).toHaveLength(100)
+    const task = store.call('unlikeCreate', { accountId: 'a', id: 'round1', workIds: chosen, mode: 'batch' })
+    expect(task.total).toBe(100)
+    const scope = { accountId: 'a', taskId: task.id }
+    store.call('unlikeReserve', { ...scope, workId: chosen[0]! })
+    store.call('unlikeFinish', {
+      ...scope,
+      workId: chosen[0]!,
+      status: 'success',
+      reason: null,
+      errorCode: null
+    })
+    store.call('unlikeUpdate', { ...scope, status: 'stopped', reason: null })
+    expect(store.call('query', query).total).toBe(104)
+    expect(store.call('deleteLocal', { accountId: 'a', workIds: ids }).removed).toBe(104)
+    expect(store.call('query', local).total).toBe(105)
+    const queue = store.call('queueCreate', {
+      accountId: 'a',
+      source: { type: 'filter', filter: local },
+      mode: 'sequence'
+    })
+    expect(queue).toMatchObject({ source: 'local', total: 105 })
+    expect(store.call('localRemove', { accountId: 'a', workIds: ['1'], folderId: folder!.id })).toEqual({
+      removed: 1
+    })
+    expect(store.call('query', { ...local, folderId: folder!.id }).total).toBe(104)
+    expect(store.call('localStatus', { accountId: 'a', workId: '1' })).toEqual({ inLibrary: true })
+    expect(store.call('localRemove', { accountId: 'a', workIds: ['2'], folderId: folder!.id })).toEqual({
+      removed: 1
+    })
+    expect(store.call('localStatus', { accountId: 'a', workId: '2' })).toEqual({ inLibrary: false })
+    expect(store.call('query', local).total).toBe(104)
+    store.call('localFolderChange', { accountId: 'b', action: 'delete', folderId: folder!.id })
+    expect(store.call('query', { ...local, folderId: folder!.id }).total).toBe(0)
+    expect(store.call('query', { ...local, folderId: later.id }).items.map(({ id }) => id)).toEqual(['1'])
+    expect(store.call('query', local).total).toBe(1)
+    expect(store.call('queueState', { accountId: 'a' })?.total).toBe(105)
+    store.call('localRemove', { accountId: 'a', workIds: ['1'] })
+    expect(store.call('localStatus', { accountId: 'a', workId: '1' })).toEqual({ inLibrary: false })
+    expect(store.call('query', local).total).toBe(0)
+  })
+
+  it('copies and moves shared folder memberships without duplicating or orphaning works', () => {
+    const { store, file } = setup()
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      items: ['1', '2', '3'].map(item),
+      cursor: '0',
+      hasMore: false
+    })
+    store.call('createAccount', { id: 'b', name: 'B' })
+    for (const [newFolder, workIds] of [
+      ['A', ['1', '2', '3']],
+      ['B', ['1']],
+      ['C', ['2']]
+    ] as const) {
+      store.call('localAdd', { accountId: 'a', workIds: [...workIds], folderIds: [], newFolder })
+    }
+    const folders = () => store.call('localFolders', { accountId: 'b' })
+    const [from, to, other] = folders()
+    const counts = () => folders().map(({ count }) => count)
+    const transfer = { accountId: 'b', fromFolderId: from!.id, toFolderId: to!.id }
+    expect(counts()).toEqual([3, 1, 1])
+    expect(store.call('localTransfer', { ...transfer, mode: 'copy', workIds: ['1', '2', '2'] })).toEqual({
+      count: 2,
+      added: 1
+    })
+    expect(counts()).toEqual([3, 2, 1])
+    expect(() => store.call('localTransfer', { ...transfer, mode: 'move', workIds: ['3', '9'] })).toThrow(
+      /重新选择/
+    )
+    expect(() =>
+      store.call('localTransfer', { ...transfer, mode: 'move', toFolderId: from!.id, workIds: ['3'] })
+    ).toThrow(/其他文件夹/)
+
+    const raw = new DatabaseSync(file)
+    try {
+      raw.exec(
+        "CREATE TRIGGER fail_move BEFORE DELETE ON local_members WHEN OLD.workId='3' BEGIN SELECT RAISE(ABORT,'fixture move failure'); END;"
+      )
+      expect(() => store.call('localTransfer', { ...transfer, mode: 'move', workIds: ['2', '3'] })).toThrow(
+        /fixture move failure/
+      )
+      expect(counts()).toEqual([3, 2, 1])
+      raw.exec('DROP TRIGGER fail_move')
+    } finally {
+      raw.close()
+    }
+
+    expect(store.call('localTransfer', { ...transfer, mode: 'move', workIds: ['2', '3'] })).toEqual({
+      count: 2,
+      added: 1
+    })
+    expect(counts()).toEqual([1, 3, 1])
+    expect(store.call('query', { ...query, source: 'local', folderId: other!.id }).items[0]?.id).toBe('2')
+    expect(store.call('query', { ...query, source: 'local' }).total).toBe(3)
+    expect(store.call('query', query).total).toBe(3)
+  })
+
+  it('backs up and merges earlier account libraries without keeping unfiled works', () => {
+    const { store, file } = setup()
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '0',
+      hasMore: false,
+      items: ['1', '2', '3', '4'].map(item)
+    })
+    store.call('createAccount', { id: 'b', name: 'B' })
+    store.call('close', undefined)
+
+    const previous = new DatabaseSync(file)
+    try {
+      previous.exec(`
+        DROP TABLE local_members;
+        DROP TABLE local_items;
+        DROP TABLE local_folders;
+        CREATE TABLE local_items (
+          accountId TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          workId TEXT NOT NULL REFERENCES works(id), firstSeen INTEGER NOT NULL,
+          PRIMARY KEY(accountId,workId)
+        );
+        CREATE INDEX local_items_work ON local_items(workId);
+        CREATE TABLE local_folders (
+          id INTEGER PRIMARY KEY, accountId TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          title TEXT NOT NULL, UNIQUE(accountId,title), UNIQUE(accountId,id)
+        );
+        CREATE TABLE local_members (
+          accountId TEXT NOT NULL, folderId INTEGER NOT NULL, workId TEXT NOT NULL,
+          PRIMARY KEY(accountId,folderId,workId),
+          FOREIGN KEY(accountId,folderId) REFERENCES local_folders(accountId,id) ON DELETE CASCADE,
+          FOREIGN KEY(accountId,workId) REFERENCES local_items(accountId,workId) ON DELETE CASCADE
+        );
+        CREATE INDEX local_members_work ON local_members(accountId,workId);
+        INSERT INTO local_folders VALUES(1,'a','回看'),(2,'b','回看'),(3,'b','另一个夹'),(4,'a','空夹');
+        INSERT INTO local_items VALUES('a','1',100),('a','2',200),('b','2',300),('b','3',400),('a','4',500);
+        INSERT INTO local_members VALUES('a',1,'1'),('a',1,'2'),('b',2,'2'),('b',2,'3'),('b',3,'2');
+        DELETE FROM account_items WHERE workId='4';
+      `)
+    } finally {
+      previous.close()
+    }
+
+    const reopened = new Store(file)
+    stores.push(reopened)
+    const local = { ...query, accountId: 'b', source: 'local' as const }
+    const ids = (folderId: string) =>
+      reopened
+        .call('query', { ...local, folderId })
+        .items.map(({ id }) => id)
+        .sort()
+    expect(ids('1')).toEqual(['1', '2', '3'])
+    expect(ids('3')).toEqual(['2'])
+    expect(ids('4')).toEqual([])
+    expect(reopened.call('localFolders', { accountId: 'b' })).toHaveLength(3)
+    expect(reopened.call('query', local).total).toBe(3)
+
+    const folder = join(dirname(file), 'backups')
+    const files = readdirSync(folder)
+    expect(files).toEqual([expect.stringMatching(/^before-shared-local-library-/)])
+    const snapshot = new DatabaseSync(join(folder, files[0]!), { readOnly: true })
+    try {
+      expect(snapshot.prepare('SELECT * FROM local_items WHERE workId=?').all('2')).toEqual([
+        { accountId: 'a', workId: '2', firstSeen: 200 },
+        { accountId: 'b', workId: '2', firstSeen: 300 }
+      ])
+      expect(snapshot.prepare("SELECT 1 FROM local_items WHERE workId='4'").get()).toBeDefined()
+    } finally {
+      snapshot.close()
+    }
+    const migrated = new DatabaseSync(file, { readOnly: true })
+    try {
+      expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+      expect(migrated.prepare("SELECT firstSeen FROM local_items WHERE workId='2'").get()?.firstSeen).toBe(
+        200
+      )
+      expect(migrated.prepare("SELECT 1 FROM works WHERE id='4'").get()).toBeUndefined()
+    } finally {
+      migrated.close()
+    }
+
+    reopened.call('removeAccount', { accountId: 'a' })
+    expect(ids('1')).toEqual(['1', '2', '3'])
+    expect(ids('3')).toEqual(['2'])
+    expect(reopened.call('query', { ...query, accountId: 'b' }).total).toBe(0)
+    reopened.call('close', undefined)
+    const restarted = new Store(file)
+    stores.push(restarted)
+    expect(restarted.call('query', local).total).toBe(3)
+    expect(readdirSync(folder)).toEqual(files)
   })
   it('rolls back a partially failing local deletion without removing another account data', () => {
     const { store, file } = setup()
@@ -525,11 +835,11 @@ describe('SQLite transactions and account ownership', () => {
     }
     for (const sort of ['published', 'collected'] as const) {
       const filter = { ...query, search: '旅行', sort }
-      const expected = Array.from({ length: 10 }, (_, i) =>
+      const expected = Array.from({ length: 50 }, (_, i) =>
         store.call('query', { ...filter, offset: i * 100, limit: 100 }).items.map((w) => w.id)
       ).flat()
       expect(store.call('matchingIds', filter)).toEqual(expected)
-      expect(expected).toHaveLength(1000)
+      expect(expected).toHaveLength(5000)
     }
     console.log(
       '50k SQLite benchmark:',

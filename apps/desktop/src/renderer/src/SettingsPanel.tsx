@@ -21,6 +21,7 @@ import { AccountPanel } from './AccountPanel'
 import { DataPanel } from './DataPanel'
 import { Select } from './Select'
 import { ConfirmDialog } from './ConfirmDialog'
+import { SearchField } from './SearchField'
 import './settings.css'
 
 type Props = {
@@ -44,7 +45,7 @@ const groups = [
     id: 'playback',
     title: '播放',
     icon: Play,
-    keywords: '播放 自动 连播 失焦 暂停 滚轮 快进 后退 点赞 取消 确认 提示'
+    keywords: '播放 自动 连播 失焦 暂停 滚轮 快进 后退 点赞 取消 确认 提示 本地库 移除'
   },
   {
     id: 'shortcuts',
@@ -86,7 +87,7 @@ function Toggle({
 }) {
   return (
     <input
-      className="setting-switch"
+      className="toggle-switch"
       type="checkbox"
       aria-label={label}
       checked={value}
@@ -132,20 +133,15 @@ export function SettingsPanel({
     <div className="panel-scroll settings-scroll">
       <div className="settings-top">
         <span>应用偏好</span>
-        <label className="settings-search">
-          <Search size={16} />
-          <input
-            aria-label="搜索设置"
-            placeholder="搜索设置"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          {search && (
-            <button aria-label="清空设置搜索" onClick={() => setSearch('')}>
-              ×
-            </button>
-          )}
-        </label>
+        <SearchField
+          key={active}
+          className="settings-search"
+          label="搜索设置"
+          placeholder="搜索设置，按回车确认"
+          clearLabel="清空设置搜索"
+          value={search}
+          submit={setSearch}
+        />
       </div>
       <div className="settings-layout">
         <nav className="settings-nav" aria-label="设置分类">
@@ -278,6 +274,13 @@ export function SettingsPanel({
                 label="取消单条点赞前确认"
                 value={preferences.confirmUnlike}
                 change={(confirmUnlike) => updatePreferences({ confirmUnlike })}
+              />
+            </Row>
+            <Row label="从本地库移除前确认">
+              <Toggle
+                label="从本地库移除前确认"
+                value={preferences.confirmLocalRemoval}
+                change={(confirmLocalRemoval) => updatePreferences({ confirmLocalRemoval })}
               />
             </Row>
             <Row label="快进 / 后退步长">

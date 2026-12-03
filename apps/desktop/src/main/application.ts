@@ -13,6 +13,7 @@ import type {
   Diagnostics,
   FavoritesTask,
   MobileLibrarySource,
+  PlaybackScope,
   Query,
   Snapshot
 } from '../shared/contracts'
@@ -21,7 +22,10 @@ import { DouyinEngine } from './douyin/engine'
 import {
   parseIdentity,
   parseLikedPage,
+  parseLikeState,
   parseMedia,
+  parseWork,
+  parseWriteResult,
   parseFavoriteFolders,
   parseFavoritesPage,
   parseCommentPage
@@ -42,10 +46,10 @@ import { saveMobileLibrary } from './mobile-export'
 import { themeSchema, type Theme } from '../shared/preferences'
 
 const storedTheme = themeSchema.catch('dark')
-const themeColors = {
+export const themeColors = {
   light: { color: '#f7f8fb', symbolColor: '#202436' },
   classic: { color: '#101014', symbolColor: '#ececf2' },
-  dark: { color: '#000000', symbolColor: '#f2f2f2' }
+  dark: { color: '#181818', symbolColor: '#f2f2f2' }
 }
 
 export class Application {
@@ -211,7 +215,10 @@ export class Application {
   }
   async applyAppearance(theme?: Theme): Promise<void> {
     const value = theme ?? storedTheme.parse(await this.database.call('setting', { key: 'theme' }))
-    const colors = this.playerVisible ? { color: '#111113', symbolColor: '#ececf2' } : themeColors[value]
+    const colors =
+      this.playerVisible && value !== 'dark'
+        ? { color: '#111113', symbolColor: '#ececf2' }
+        : themeColors[value]
     const win = this.parent()
     if (!win || win.isDestroyed()) return
     win.setBackgroundColor(colors.color)
@@ -236,6 +243,64 @@ export class Application {
     if (!account || snapshot.activeAccountId !== accountId)
       throw new AppError('ACCOUNT_CHANGED', '操作账号已变化，请重新选择。')
     return account
+  }
+  private async currentPlaybackWork(scope: PlaybackScope & { workId: string }) {
+    const queue = await this.database.call('queueState', { accountId: scope.accountId })
+    if (
+      !queue ||
+      queue.queueId !== scope.queueId ||
+      queue.revision !== scope.revision ||
+      queue.work.id !== scope.workId
+    )
+      throw new AppError('QUEUE_CHANGED', '播放作品已变化，请在当前作品重新操作。')
+    return queue
+  }
+  private async likeCurrent(scope: PlaybackScope & { workId: string }): Promise<{ liked: true }> {
+    const { accountId, workId } = scope
+    await this.active(accountId)
+    this.assertAvailable(accountId, ['detail'])
+    return this.run(accountId, async (check) => {
+      const verifyTarget = async () => {
+        check()
+        if (this.unlike.running) throw new AppError('BUSY', '请等待当前取消点赞或收藏任务结束。')
+        if ((await this.currentPlaybackWork(scope)).source === 'local')
+          throw new AppError('INVALID_INPUT', '本地库的抖音状态仅供查看。')
+        await this.database.call('likeWriteGuard', { accountId, workId })
+        check()
+      }
+      const read = () => this.engine.request(accountId, 'detail', { aweme_id: workId })
+      await verifyTarget()
+      const account = await this.identity(accountId, check)
+      const detail = await read()
+      const liked = parseLikeState(detail, workId)
+      const work = parseWork(detail.aweme_detail)
+      await verifyTarget()
+      if (!liked) {
+        this.assertAvailable(accountId, ['likeAdd'])
+        try {
+          parseWriteResult(await this.engine.request(accountId, 'likeAdd', { aweme_id: workId }))
+        } catch (error) {
+          if (error instanceof AppError && error.code === 'API_REJECTED') throw error
+          throw new AppError('WRITE_UNCONFIRMED', '点赞结果未确认。再次点击时会先核对抖音上的状态。')
+        }
+        try {
+          if (!parseLikeState(await read(), workId)) throw new Error('Like not confirmed')
+        } catch {
+          throw new AppError('WRITE_UNCONFIRMED', '抖音尚未确认点赞状态。再次点击时会先核对。')
+        }
+      }
+      await this.database.call('savePage', {
+        accountId,
+        remoteId: account.remoteId!,
+        items: [work],
+        preserveCheckpoint: true,
+        cursor: '0',
+        hasMore: false
+      })
+      this.libraryRevision++
+      this.changed()
+      return { liked: true }
+    })
   }
   private async run<T>(
     accountId: string,
@@ -734,6 +799,7 @@ export class Application {
         'favoritesStart',
         'favoritesProbe',
         'unlikeStart',
+        'likeCurrent',
         'collectPage',
         'favoriteEditor',
         'favoriteSave',
@@ -773,6 +839,7 @@ export class Application {
         'favoriteEditor',
         'favoriteSave',
         'favoriteCreateFolder',
+        'likeCurrent',
         'unlikeVerify'
       ].includes(command)
     )
@@ -988,6 +1055,8 @@ export class Application {
       case 'favoriteStatus':
         await this.active(input.accountId)
         return this.database.call('favoriteStatus', input)
+      case 'likeCurrent':
+        return this.likeCurrent(input)
       case 'favoriteEditor':
         await this.active(input.accountId)
         this.assertAvailable(input.accountId, ['detail', 'folders'])
@@ -1071,7 +1140,22 @@ export class Application {
             input.accountId,
             input.source === 'favorites' ? ['detail', 'favoriteRemove'] : ['unlike']
           )
-          return this.unlike.start(input.accountId, input.workIds, input.mode, input.source)
+          const playback =
+            input.mode === 'single' && input.playback
+              ? await this.currentPlaybackWork({
+                  ...input.playback,
+                  accountId: input.accountId,
+                  workId: input.workIds[0]
+                })
+              : null
+          if (playback?.source === 'local') throw new AppError('INVALID_INPUT', '本地库的抖音状态仅供查看。')
+          return this.unlike.start(
+            input.accountId,
+            input.workIds,
+            input.mode,
+            input.source,
+            playback?.source === 'favorites'
+          )
         })
       case 'unlikeControl': {
         await this.active(input.accountId)
@@ -1127,6 +1211,21 @@ export class Application {
       case 'queueMonths':
         await this.active(input.accountId)
         return this.database.call('queueMonths', input)
+      case 'localFolders':
+      case 'localStatus':
+        await this.active(input.accountId)
+        return this.database.call(command, input)
+      case 'localFolderChange':
+      case 'localAdd':
+      case 'localTransfer':
+      case 'localRemove':
+        return this.exclusive(async () => {
+          await this.active(input.accountId)
+          const result = await this.database.call(command, input)
+          this.libraryRevision++
+          this.changed()
+          return result
+        })
       case 'deleteLocal': {
         return this.exclusive(async () => {
           await this.active(input.accountId)

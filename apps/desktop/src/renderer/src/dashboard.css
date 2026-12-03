@@ -4,17 +4,16 @@
   overflow: auto;
   padding: 0 24px 28px;
   scrollbar-gutter: stable;
+  container: dashboard / inline-size;
 }
 .dashboard-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--surface);
-  margin-bottom: 20px;
+  grid-area: metrics;
+  min-width: 0;
 }
 .overview-metric {
-  padding: 22px 24px;
+  padding: 0 14px;
   min-width: 0;
 }
 .overview-metric + .overview-metric {
@@ -23,7 +22,7 @@
 .overview-metric > span {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   color: var(--muted);
   font-size: 12px;
 }
@@ -32,15 +31,16 @@
 }
 .overview-metric strong {
   display: block;
-  margin-top: 14px;
-  font-size: 32px;
+  margin-top: 9px;
+  font-size: 26px;
   line-height: 1;
   font-weight: 600;
   letter-spacing: -1px;
   font-variant-numeric: tabular-nums;
 }
 .overview-metric:last-child strong {
-  font-size: 26px;
+  font-size: 22px;
+  white-space: nowrap;
 }
 .dashboard-section-title {
   display: flex;
@@ -105,27 +105,26 @@
 .overview-error button {
   font-size: 11px;
 }
-@media (max-width: 1120px) {
-  .overview-metric {
-    padding: 20px 18px;
+@container dashboard (max-width: 720px) {
+  .dashboard-metrics {
+    border-top: 1px solid var(--line);
+    padding-top: 13px;
+  }
+  .overview-metric:first-child {
+    padding-left: 0;
   }
 }
-@media (max-width: 850px) {
+@container dashboard (max-width: 390px) {
   .dashboard-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 11px;
   }
   .overview-metric:nth-child(3) {
+    padding-left: 0;
     border-left: 0;
   }
   .overview-metric:nth-child(n + 3) {
     border-top: 1px solid var(--line);
-  }
-}
-@media (max-width: 540px) {
-  .overview-metric {
-    padding: 18px 12px;
-  }
-  .overview-metric strong {
-    font-size: 27px;
+    padding-top: 10px;
   }
 }

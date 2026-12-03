@@ -6,6 +6,8 @@ import type {
   Filter,
   LibraryPage,
   LibraryOverview,
+  LocalFolderChange,
+  LocalTransfer,
   MobileLibrarySource,
   PageResult,
   Query,
@@ -51,6 +53,7 @@ export interface Inputs {
   favoriteFolders: { accountId: string }
   favoriteStatus: { accountId: string; workId: string }
   favoriteWriteGuard: { accountId: string; workId: string }
+  likeWriteGuard: { accountId: string; workId: string }
   favoriteRememberFolder: { accountId: string; remoteId: string; folder: FavoriteFolder }
   favoriteConfirm: { accountId: string; remoteId: string; work: Work; folder?: FavoriteFolder }
   accounts: undefined
@@ -95,7 +98,19 @@ export interface Inputs {
   workCover: { accountId: string; workId: string; coverUrl: string }
   mobileLibraryExport: { accountId: string; source?: MobileLibrarySource }
   libraryOverview: { accountId: string }
-  matchingIds: Filter & { excludeIds?: string[] }
+  matchingIds: Filter & { excludeIds?: string[]; selectedIds?: string[] }
+  localFolders: { accountId: string; workId?: string }
+  localStatus: { accountId: string; workId: string }
+  localFolderChange: LocalFolderChange
+  localAdd: {
+    accountId: string
+    workIds: string[]
+    folderIds: string[]
+    newFolder?: string
+    editFolders?: boolean
+  }
+  localTransfer: LocalTransfer
+  localRemove: { accountId: string; workIds: string[]; folderId?: string | null }
   deleteLocal: { accountId: string; workIds: string[] }
   unlikeTask: { accountId: string; taskId?: string }
   unlikeHistory: { accountId: string }
@@ -107,6 +122,7 @@ export interface Inputs {
     workIds: string[]
     mode: 'single' | 'batch'
     source?: 'likes' | 'favorites'
+    allowSaved?: boolean
   }
   unlikeUpdate: {
     accountId: string
@@ -154,6 +170,7 @@ export interface Replies {
   favoriteFolders: FavoriteFolder[]
   favoriteStatus: { collected: boolean }
   favoriteWriteGuard: null
+  likeWriteGuard: null
   favoriteRememberFolder: FavoriteFolder
   favoriteConfirm: null
   accounts: Account[]
@@ -175,6 +192,12 @@ export interface Replies {
   mobileLibraryExport: { text: string; count: number }
   libraryOverview: Omit<LibraryOverview, 'metadataBytes'>
   matchingIds: string[]
+  localFolders: Outputs['localFolders']
+  localStatus: Outputs['localStatus']
+  localFolderChange: null
+  localAdd: Outputs['localAdd']
+  localTransfer: Outputs['localTransfer']
+  localRemove: Outputs['localRemove']
   deleteLocal: { removed: number }
   unlikeTask: UnlikeTask | null
   unlikeHistory: UnlikeTask[]

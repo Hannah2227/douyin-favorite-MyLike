@@ -9,7 +9,9 @@ export async function metadataBytes(folder: string): Promise<number> {
     const sizes = await Promise.all(
       ['mylike.sqlite', 'mylike.sqlite-wal', 'mylike.sqlite-shm'].map(async (file) => {
         try {
-          return (await stat(join(folder, file))).size
+          const info = await stat(join(folder, file))
+          if (!info.isFile()) throw new Error('Metadata path is not a file')
+          return info.size
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
           throw error

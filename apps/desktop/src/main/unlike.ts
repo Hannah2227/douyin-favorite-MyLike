@@ -31,10 +31,18 @@ export class UnlikeService {
     accountId: string,
     workIds: string[],
     mode: 'single' | 'batch',
-    source: UnlikeTask['source'] = 'likes'
+    source: UnlikeTask['source'] = 'likes',
+    allowSaved = false
   ): Promise<UnlikeTask> {
     if (this.running) throw new AppError('BUSY', '请先停止当前取消点赞或收藏任务。')
-    const task = await this.db.call('unlikeCreate', { accountId, workIds, mode, source, id: randomUUID() })
+    const task = await this.db.call('unlikeCreate', {
+      accountId,
+      workIds,
+      mode,
+      source,
+      allowSaved,
+      id: randomUUID()
+    })
     this.launch(task)
     return task
   }

@@ -11,7 +11,7 @@ import {
 } from './preferences'
 export { playbackPreferencesSchema, shortcutKeys } from './preferences'
 
-export const MAX_BATCH_SIZE = 1000
+export const MAX_BATCH_SIZE = 100
 export const MIN_LIBRARY_YEAR = 2000
 export const MAX_LIBRARY_YEAR = 2200
 export const idSchema = z.string().uuid()
@@ -20,6 +20,7 @@ export type MobileLibrarySource = 'likes' | 'favorites'
 export const filterSchema = z.object({
   accountId: idSchema,
   search: z.string().max(200).default(''),
+  pastPublicationBeforeYear: z.number().int().min(MIN_LIBRARY_YEAR).max(MAX_LIBRARY_YEAR).optional(),
   author: z.string().min(1).max(500).optional(),
   mediaType: z.enum(['all', 'video', 'gallery']).default('all'),
   year: z
@@ -28,7 +29,7 @@ export const filterSchema = z.object({
     .default(null),
   month: z.number().int().min(1).max(12).nullable().default(null),
   sort: z.enum(['published', 'collected', 'liked']).default('published'),
-  source: z.enum(['likes', 'favorites', 'all']).optional(),
+  source: z.enum(['likes', 'favorites', 'all', 'local']).optional(),
   folderId: workIdSchema.nullable().optional()
 })
 export const querySchema = filterSchema.extend({
@@ -49,7 +50,7 @@ const queueSourceSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('filter'), filter: filterSchema.omit({ accountId: true }) }),
   z.object({
     type: z.literal('ids'),
-    source: z.enum(['likes', 'favorites']).optional(),
+    source: z.enum(['likes', 'favorites', 'local']).optional(),
     ids: z.array(workIdSchema).min(1).max(100000),
     sort: z.enum(['published', 'collected', 'liked']).default('published')
   })
@@ -95,6 +96,7 @@ export const commands = {
   }),
   favoriteFolders: z.object({ accountId: idSchema }),
   favoriteStatus: z.object({ accountId: idSchema, workId: workIdSchema }),
+  likeCurrent: playbackScopeSchema.extend({ workId: workIdSchema }),
   favoriteEditor: playbackScopeSchema.extend({ workId: workIdSchema }),
   favoriteSave: z.object({
     accountId: idSchema,
@@ -118,13 +120,48 @@ export const commands = {
   stopRequest: z.object({}),
   query: querySchema,
   libraryOverview: z.object({ accountId: idSchema }),
-  matchingIds: filterSchema.extend({ excludeIds: z.array(workIdSchema).max(100_000).optional() }),
+  matchingIds: filterSchema.extend({
+    excludeIds: z.array(workIdSchema).optional(),
+    selectedIds: z.array(workIdSchema).optional()
+  }),
+  localFolders: z.object({ accountId: idSchema, workId: workIdSchema.optional() }),
+  localStatus: z.object({ accountId: idSchema, workId: workIdSchema }),
+  localFolderChange: z.discriminatedUnion('action', [
+    z.object({ accountId: idSchema, action: z.literal('create'), name: z.string().trim().min(1).max(40) }),
+    z.object({
+      accountId: idSchema,
+      action: z.literal('rename'),
+      folderId: workIdSchema,
+      name: z.string().trim().min(1).max(40)
+    }),
+    z.object({ accountId: idSchema, action: z.literal('delete'), folderId: workIdSchema })
+  ]),
+  localAdd: z.object({
+    accountId: idSchema,
+    workIds: z.array(workIdSchema).min(1),
+    folderIds: z.array(workIdSchema),
+    newFolder: z.string().trim().max(40).optional(),
+    editFolders: z.boolean().optional()
+  }),
+  localTransfer: z.object({
+    accountId: idSchema,
+    mode: z.enum(['move', 'copy']),
+    fromFolderId: workIdSchema,
+    toFolderId: workIdSchema,
+    workIds: z.array(workIdSchema).min(1)
+  }),
+  localRemove: z.object({
+    accountId: idSchema,
+    workIds: z.array(workIdSchema).min(1),
+    folderId: workIdSchema.nullable().optional()
+  }),
   deleteLocal: z.object({ accountId: idSchema, workIds: z.array(workIdSchema).min(1).max(100000) }),
   unlikeStart: z.object({
     accountId: idSchema,
     workIds: z.array(workIdSchema).min(1).max(MAX_BATCH_SIZE),
     source: z.enum(['likes', 'favorites']).default('likes'),
-    mode: z.enum(['single', 'batch'])
+    mode: z.enum(['single', 'batch']),
+    playback: playbackScopeSchema.omit({ accountId: true }).optional()
   }),
   unlikeControl: z.object({ accountId: idSchema, taskId: idSchema, action: z.enum(['resume', 'stop']) }),
   unlikeItems: z.object({
@@ -192,6 +229,8 @@ export const commands = {
   diagnostics: z.object({})
 }
 export type Command = keyof typeof commands
+export type LocalFolderChange = z.infer<typeof commands.localFolderChange>
+export type LocalTransfer = z.infer<typeof commands.localTransfer>
 export type Query = z.infer<typeof querySchema>
 export type Filter = z.infer<typeof filterSchema>
 export type PlaybackPreferences = z.infer<typeof playbackPreferencesSchema>
@@ -203,7 +242,7 @@ export interface QueueMonths {
   months: { key: number; count: number }[]
 }
 export interface QueueState extends PlaybackScope {
-  source?: 'likes' | 'favorites' | 'all'
+  source?: 'likes' | 'favorites' | 'all' | 'local'
   mode: 'sequence' | 'shuffle'
   index: number
   total: number
@@ -232,6 +271,8 @@ export interface Work {
 }
 export interface Media {
   work: Work
+  liked: boolean | null
+  collected: boolean | null
   videos: string[]
   images: { url: string; liveUrl: string | null }[]
   music: string | null
@@ -255,7 +296,13 @@ export interface LibraryOverview {
   overlap: number
   folders: number
   years: { year: number | null; count: number }[]
+  months: { year: number; month: number; count: number }[]
   authors: { nickname: string; count: number }[]
+  anniversary: {
+    search: string
+    beforeYear: number
+    items: Pick<Work, 'id' | 'title' | 'publishedAt' | 'coverUrl' | 'mediaType' | 'isLive'>[]
+  }
 }
 export type EngineStatus = 'stopped' | 'starting' | 'ready' | 'visible' | 'failed'
 export interface CollectionTask {
@@ -414,6 +461,7 @@ export interface Outputs {
   favoritesControl: FavoritesTask
   favoriteFolders: FavoriteFolder[]
   favoriteStatus: { collected: boolean }
+  likeCurrent: { liked: true }
   favoriteEditor: FavoriteEditor
   favoriteSave: { collected: true; foldersAdded: number }
   favoriteCreateFolder: FavoriteFolder
@@ -436,6 +484,12 @@ export interface Outputs {
   query: LibraryPage
   libraryOverview: LibraryOverview
   matchingIds: string[]
+  localFolders: { id: string; title: string; count: number; included: boolean }[]
+  localStatus: { inLibrary: boolean }
+  localFolderChange: null
+  localAdd: { count: number }
+  localTransfer: { count: number; added: number }
+  localRemove: { removed: number }
   deleteLocal: { removed: number }
   unlikeStart: UnlikeTask
   unlikeControl: UnlikeTask

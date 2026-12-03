@@ -1,5 +1,5 @@
 export type WriteOperation =
-  'unlike' | 'favoriteRemove' | 'favoriteAdd' | 'favoriteFolderAdd' | 'favoriteFolderCreate'
+  'likeAdd' | 'unlike' | 'favoriteRemove' | 'favoriteAdd' | 'favoriteFolderAdd' | 'favoriteFolderCreate'
 export type Operation =
   | 'self'
   | 'likes'
@@ -11,9 +11,14 @@ export type Operation =
   | 'commentReplies'
   | WriteOperation
 export function isWriteOperation(operation: Operation): operation is WriteOperation {
-  return ['unlike', 'favoriteRemove', 'favoriteAdd', 'favoriteFolderAdd', 'favoriteFolderCreate'].includes(
-    operation
-  )
+  return [
+    'likeAdd',
+    'unlike',
+    'favoriteRemove',
+    'favoriteAdd',
+    'favoriteFolderAdd',
+    'favoriteFolderCreate'
+  ].includes(operation)
 }
 export interface PageRequest {
   id: string
@@ -32,6 +37,7 @@ async function requestInPage(request: PageRequest) {
     comments: '/aweme/v1/web/comment/list/',
     commentReplies: '/aweme/v1/web/comment/list/reply/',
     unlike: '/aweme/v1/web/commit/item/digg/',
+    likeAdd: '/aweme/v1/web/commit/item/digg/',
     favorites: '/aweme/v1/web/aweme/listcollection/',
     folders: '/aweme/v1/web/collects/list/',
     folderItems: '/aweme/v1/web/collects/video/list/',
@@ -45,6 +51,8 @@ async function requestInPage(request: PageRequest) {
   const controller = new AbortController()
   controllers.set(request.id, controller)
   const timer = setTimeout(() => controller.abort(), request.timeout)
+  const digg = request.operation === 'unlike' || request.operation === 'likeAdd'
+  const form = digg || ['favorites', 'favoriteAdd', 'favoriteRemove'].includes(request.operation)
   const params = new URLSearchParams({
     device_platform: 'webapp',
     aid: '6383',
@@ -54,9 +62,7 @@ async function requestInPage(request: PageRequest) {
     update_version_code: '170400',
     cookie_enabled: 'true',
     platform: 'PC',
-    ...(['unlike', 'favorites', 'favoriteAdd', 'favoriteRemove'].includes(request.operation)
-      ? {}
-      : request.parameters)
+    ...(form ? {} : request.parameters)
   })
   const collection = ['favorites', 'folders', 'folderItems'].includes(request.operation)
   const commentRead = request.operation === 'comments' || request.operation === 'commentReplies'
@@ -126,42 +132,31 @@ async function requestInPage(request: PageRequest) {
       cache: 'no-store',
       signal: controller.signal,
       ...(referrer ? { referrer } : {}),
-      method: [
-        'unlike',
-        'favorites',
-        'favoriteAdd',
-        'favoriteRemove',
-        'favoriteFolderAdd',
-        'favoriteFolderCreate'
-      ].includes(request.operation)
-        ? 'POST'
-        : 'GET',
+      method:
+        form || ['favoriteFolderAdd', 'favoriteFolderCreate'].includes(request.operation) ? 'POST' : 'GET',
       headers: {
         accept: 'application/json, text/plain, */*',
         ...(request.operation === 'favorites' ? { 'x-secsdk-csrf-token': 'DOWNGRADE' } : {}),
-        ...(['unlike', 'favorites', 'favoriteAdd', 'favoriteRemove'].includes(request.operation)
-          ? { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' }
-          : {})
+        ...(form ? { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {})
       },
-      body:
-        request.operation === 'unlike'
+      body: digg
+        ? new URLSearchParams({
+            aweme_id: request.parameters.aweme_id ?? '',
+            item_type: '0',
+            type: request.operation === 'likeAdd' ? '1' : '0'
+          }).toString()
+        : request.operation === 'favoriteAdd' || request.operation === 'favoriteRemove'
           ? new URLSearchParams({
               aweme_id: request.parameters.aweme_id ?? '',
-              item_type: '0',
-              type: '0'
+              action: request.operation === 'favoriteRemove' ? '0' : '1',
+              aweme_type: request.parameters.aweme_type ?? '0'
             }).toString()
-          : request.operation === 'favoriteAdd' || request.operation === 'favoriteRemove'
+          : request.operation === 'favorites'
             ? new URLSearchParams({
-                aweme_id: request.parameters.aweme_id ?? '',
-                action: request.operation === 'favoriteRemove' ? '0' : '1',
-                aweme_type: request.parameters.aweme_type ?? '0'
+                cursor: request.parameters.cursor ?? '0',
+                count: request.parameters.count ?? '20'
               }).toString()
-            : request.operation === 'favorites'
-              ? new URLSearchParams({
-                  cursor: request.parameters.cursor ?? '0',
-                  count: request.parameters.count ?? '20'
-                }).toString()
-              : undefined
+            : undefined
     })
     const length = Number(response.headers.get('content-length') ?? 0)
     if (length > 16 * 1024 * 1024) return { id: request.id, error: 'TOO_LARGE' }

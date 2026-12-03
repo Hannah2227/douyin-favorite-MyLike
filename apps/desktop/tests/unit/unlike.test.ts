@@ -132,6 +132,10 @@ it('recovers an interrupted write as unknown, blocks new writes across history, 
   ).toThrow(/账号已变化/)
   reopened.call('unlikeResolve', { ...scope, workId: '1', liked: true })
   expect(reopened.call('query', query).total).toBe(2)
+  expect(() =>
+    reopened.call('unlikeCreate', { accountId: 'a', id: 'new', mode: 'single', workIds: ['1'] })
+  ).toThrow(/继续或停止/)
+  reopened.call('unlikeUpdate', { ...scope, status: 'stopped', reason: null })
   expect(
     reopened.call('unlikeCreate', { accountId: 'a', id: 'new', mode: 'single', workIds: ['1'] }).pending
   ).toBe(1)

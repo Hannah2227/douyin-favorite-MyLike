@@ -36,15 +36,13 @@
   gap: 12px;
   padding: 0 22px 15px;
 }
-.shuffle-modes {
-  display: flex;
-  gap: 7px;
-}
-.shuffle-modes button {
+.shuffle-heading .shuffle-mode {
+  flex: none;
+  margin-left: auto;
   padding: 6px 10px;
   font-size: 12px;
 }
-.shuffle-modes button[aria-pressed='true'] {
+.shuffle-heading .shuffle-mode[aria-pressed='true'] {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
   color: var(--accent);
   background: var(--soft);

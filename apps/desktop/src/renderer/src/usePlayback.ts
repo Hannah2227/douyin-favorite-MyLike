@@ -10,6 +10,7 @@ type View = {
   error: string
   unavailable?: boolean
   prepared?: HTMLVideoElement
+  viewer?: Partial<Pick<Media, 'liked' | 'collected'>>
 }
 type Cache = { queueId: string; expires: number; media?: Media; promise?: Promise<Media> }
 export function usePlayback(
@@ -98,9 +99,9 @@ export function usePlayback(
   const getMedia = (queue: QueueState, workId: string): Promise<Media> => {
     const cacheKey = `${queue.accountId}:${workId}`,
       old = cache.current.get(cacheKey)
-    if (old && old.expires > Date.now()) {
+    if (old?.queueId === queue.queueId && old.expires > Date.now()) {
       if (old.media) return Promise.resolve(old.media)
-      if (old.queueId === queue.queueId && old.promise) return old.promise
+      if (old.promise) return old.promise
     }
     const entry: Cache = { queueId: queue.queueId, expires: Date.now() + 120000 }
     cache.current.set(cacheKey, entry)
@@ -305,6 +306,12 @@ export function usePlayback(
       if (reader.current === entry) reader.current = null
     }
   }
+  const updateViewer = (accountId: string, workId: string, viewer: NonNullable<View['viewer']>) => {
+    cache.current.delete(`${accountId}:${workId}`)
+    const active = current.current
+    if (active?.queue.accountId === accountId && active.queue.work.id === workId)
+      set({ ...active, viewer: { ...active.viewer, ...viewer } })
+  }
   return {
     view,
     start,
@@ -313,6 +320,7 @@ export function usePlayback(
     ended,
     replay,
     retry,
+    updateViewer,
     exit,
     suspend: () => reader.current?.suspend(),
     report,

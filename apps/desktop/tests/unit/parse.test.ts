@@ -164,6 +164,8 @@ describe('platform responses', () => {
     const media = parseMedia({
       aweme_detail: {
         aweme_id: '123',
+        user_digged: 0,
+        collect_stat: '1',
         video: {
           play_addr_h264: { url_list: ['https://a.douyinvod.com/h264'] },
           play_addr: { url_list: ['https://a.douyinvod.com/other'] }
@@ -179,6 +181,8 @@ describe('platform responses', () => {
     })
     expect(media.images.map((i) => i.liveUrl)).toEqual([null, 'https://a.douyinvod.com/live'])
     expect(media.videos[0]).toBe('https://a.douyinvod.com/h264')
+    expect(media).toMatchObject({ liked: false, collected: true })
+    expect(parseMedia({ aweme_detail: { aweme_id: '123' } })).toMatchObject({ liked: null, collected: null })
   })
 })
 

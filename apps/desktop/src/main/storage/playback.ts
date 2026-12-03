@@ -189,7 +189,7 @@ export class PlaybackStore {
         const insert = this.db.prepare('INSERT INTO playback_items VALUES(?,?,?)')
         ids.forEach((workId, index) => insert.run(id, index, workId))
         this.db.exec(
-          'DELETE FROM works WHERE NOT EXISTS(SELECT 1 FROM account_items a WHERE a.workId=works.id) AND NOT EXISTS(SELECT 1 FROM playback_items q WHERE q.workId=works.id) AND NOT EXISTS(SELECT 1 FROM saved_items s WHERE s.workId=works.id)'
+          'DELETE FROM works WHERE NOT EXISTS(SELECT 1 FROM account_items a WHERE a.workId=works.id) AND NOT EXISTS(SELECT 1 FROM playback_items q WHERE q.workId=works.id) AND NOT EXISTS(SELECT 1 FROM saved_items s WHERE s.workId=works.id) AND NOT EXISTS(SELECT 1 FROM local_items l WHERE l.workId=works.id)'
         )
         return this.state(this.row(input.accountId, id))
       })

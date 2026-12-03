@@ -2,10 +2,10 @@ import { filterSchema, type Filter } from '../../shared/contracts'
 import type { AppPreferences } from '../../shared/preferences'
 
 type BrowseMode = AppPreferences['libraryMode']
-export const browseKey = (accountId: string, source: 'likes' | 'favorites') =>
+export const browseKey = (accountId: string, source: 'likes' | 'favorites' | 'local') =>
   'mylike.browse.v1.' + accountId + '.' + source
 
-export function readBrowse(key: string, accountId: string | null, source?: 'favorites') {
+export function readBrowse(key: string, accountId: string | null, source?: 'favorites' | 'local') {
   const defaults: Filter = {
     accountId: accountId ?? '',
     source,
@@ -63,6 +63,7 @@ export function saveBrowse(
 export function removeBrowse(accountId: string) {
   try {
     localStorage.removeItem(browseKey(accountId, 'likes'))
+    localStorage.removeItem(browseKey(accountId, 'local'))
     localStorage.removeItem(browseKey(accountId, 'favorites'))
   } catch {
     // Renderer storage can be unavailable.

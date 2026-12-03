@@ -56,6 +56,15 @@ const overlap = (a: string, b: string) => contains(a, b) || contains(b, a)
 const detail = (error: unknown) =>
   error instanceof AppError ? error.message : '请检查磁盘空间、文件权限和文件占用。'
 
+export class StorageUnavailableError extends AppError {
+  constructor(
+    readonly directory: string,
+    reason = '请检查原磁盘是否已连接，以及是否有权限读取数据。'
+  ) {
+    super('STORAGE_UNAVAILABLE', '数据目录不可用。' + reason)
+  }
+}
+
 function profileDigest(root: string): string {
   const hash = createHash('sha256')
   const buffer = Buffer.allocUnsafe(1024 * 1024)
@@ -239,15 +248,92 @@ export class StorageLocation {
       state = this.copy(state.pending)
       this.save(state)
     }
-    if (
-      !same(state.directory, this.anchor) &&
-      (!existsSync(state.directory) ||
-        !same(realpathSync(state.directory), state.directory) ||
-        (!state.creating && !existsSync(join(state.directory, database))))
-    )
-      throw new AppError('STORAGE_UNAVAILABLE', '数据目录不可用。请连接原磁盘并检查权限后重新打开 MyLike。')
+    if (!same(state.directory, this.anchor)) {
+      try {
+        if (
+          !lstatSync(state.directory).isDirectory() ||
+          !same(realpathSync(state.directory), state.directory) ||
+          (!state.creating && !lstatSync(join(state.directory, database)).isFile())
+        )
+          throw new StorageUnavailableError(state.directory)
+      } catch {
+        throw new StorageUnavailableError(state.directory)
+      }
+    }
     this.warning = state.warning
     return state.directory
+  }
+
+  defaultRecoveryDirectory(): string | undefined {
+    if (this.newProfile) {
+      try {
+        return this.checkRecoveryDirectory(this.newProfile, true)
+      } catch {
+        return undefined
+      }
+    }
+  }
+
+  private checkRecoveryDirectory(directory: string, create: boolean): string {
+    const target = resolve(directory)
+    if (
+      !isAbsolute(directory) ||
+      target.startsWith('\\\\') ||
+      same(target, dirname(target)) ||
+      (this.installDirectory && overlap(this.installDirectory, target)) ||
+      (overlap(this.anchor, target) && (create || !same(this.anchor, target)))
+    )
+      throw new AppError('STORAGE_TARGET', '请选择独立的本地数据文件夹。')
+
+    const exists = existsSync(target)
+    if (!exists && !create) throw new StorageUnavailableError(target)
+    const checkPath = exists ? target : dirname(target)
+    if (!lstatSync(checkPath).isDirectory() || !same(realpathSync(checkPath), checkPath))
+      throw new AppError('STORAGE_TARGET', '请选择本地磁盘上的普通文件夹。')
+    if (create && exists && readdirSync(target).length)
+      throw new AppError('STORAGE_NOT_EMPTY', '这个文件夹已有内容。请选择或新建一个空文件夹。')
+    return target
+  }
+
+  async recover(
+    unavailable: string,
+    directory: string,
+    create: boolean,
+    openDatabase: (file: string) => Promise<void>
+  ): Promise<void> {
+    const previous = this.read()
+    if (!same(previous.directory, unavailable))
+      throw new AppError('STORAGE_BUSY', '数据位置已改变，请重新打开 MyLike。')
+    const target = this.checkRecoveryDirectory(directory, create)
+    const file = join(target, database)
+    if (create) {
+      if (!existsSync(target)) mkdirSync(target)
+      closeSync(openSync(file, 'wx'))
+    } else {
+      try {
+        if (!lstatSync(file).isFile()) throw new Error('Missing database')
+        const existing = new DatabaseSync(file, { readOnly: true })
+        try {
+          if (!existing.prepare('PRAGMA user_version').get()?.user_version)
+            throw new Error('Uninitialized database')
+          existing.prepare('SELECT id FROM accounts LIMIT 0')
+          existing.prepare('SELECT id FROM works LIMIT 0')
+          existing.prepare('SELECT accountId, workId FROM account_items LIMIT 0')
+          existing.prepare('SELECT key, value FROM settings LIMIT 0')
+        } finally {
+          existing.close()
+        }
+      } catch {
+        throw new AppError(
+          'STORAGE_INVALID_DATABASE',
+          '无法读取该文件夹的 MyLike 数据。请检查位置和文件权限。'
+        )
+      }
+    }
+    await openDatabase(file)
+    if (JSON.stringify(this.read()) !== JSON.stringify(previous))
+      throw new AppError('STORAGE_BUSY', '数据位置已改变，请重新打开 MyLike。')
+    this.save({ directory: target })
   }
 
   finish(): void {

@@ -5,6 +5,7 @@ import { AppError } from '../errors'
 
 type Method =
   | 'favoriteWriteGuard'
+  | 'likeWriteGuard'
   | 'unlikeTask'
   | 'unlikeHistory'
   | 'unlikeItems'
@@ -60,7 +61,7 @@ export class UnlikeStore {
     this.db.prepare(`DELETE FROM ${table} WHERE accountId=? AND workId=?`).run(accountId, workId)
     this.db
       .prepare(
-        'DELETE FROM works WHERE id=? AND NOT EXISTS(SELECT 1 FROM account_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM playback_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM saved_items WHERE workId=?)'
+        'DELETE FROM works WHERE id=? AND NOT EXISTS(SELECT 1 FROM account_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM playback_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM saved_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM local_items WHERE workId=works.id)'
       )
       .run(workId, workId, workId, workId)
   }
@@ -70,24 +71,39 @@ export class UnlikeStore {
     if (!row) throw new AppError('WORK_NOT_FOUND', '作品不属于这个任务。')
     return row as unknown as UnlikeItem
   }
+  private target(accountId: string, workId: string, favorite: boolean, allowSaved = false) {
+    const from = favorite
+      ? 'saved_items'
+      : allowSaved
+        ? '(SELECT accountId,workId FROM account_items UNION ALL SELECT accountId,workId FROM saved_items)'
+        : 'account_items'
+    return this.db
+      .prepare(
+        `SELECT w.title FROM works w JOIN ${from} a ON a.workId=w.id WHERE a.accountId=? AND w.id=? LIMIT 1`
+      )
+      .get(accountId, workId)
+  }
   call<K extends Method>(method: K, input: Inputs[K]): Replies[K] {
     return this.dispatch(method, input) as Replies[K]
   }
   private dispatch(method: Method, input: any): unknown {
     switch (method) {
       case 'favoriteWriteGuard':
+      case 'likeWriteGuard': {
+        const favorite = method === 'favoriteWriteGuard'
         if (
           this.db
             .prepare(
-              "SELECT 1 FROM unlike_items i JOIN unlike_tasks t ON t.id=i.taskId WHERE t.accountId=? AND t.source='favorites' AND i.workId=? AND i.status IN ('unknown','inflight')"
+              "SELECT 1 FROM unlike_items i JOIN unlike_tasks t ON t.id=i.taskId WHERE t.accountId=? AND t.source=? AND i.workId=? AND i.status IN ('unknown','inflight')"
             )
-            .get(input.accountId, input.workId)
+            .get(input.accountId, favorite ? 'favorites' : 'likes', input.workId)
         )
           throw new AppError(
             'UNRESOLVED_WRITE',
-            '此作品有结果未知的取消收藏请求，请先到连接与任务重新核验，再操作收藏。'
+            `此作品有结果未知的取消${favorite ? '收藏' : '点赞'}请求，请先到任务页重新核验。`
           )
         return null
+      }
       case 'unlikeTask':
         return this.task(input.accountId, input.taskId)
       case 'unlikeHistory':
@@ -134,7 +150,6 @@ export class UnlikeStore {
           const source: UnlikeTask['source'] = input.source ?? 'likes'
           if (!['likes', 'favorites'].includes(source))
             throw new AppError('INVALID_TARGETS', '不支持的操作来源。')
-          const table = source === 'favorites' ? 'saved_items' : 'account_items'
           const account = this.db.prepare('SELECT remoteId FROM accounts WHERE id=?').get(input.accountId)
           if (!account?.remoteId) throw new AppError('AUTH_REQUIRED', '请先登录并核验当前账号身份。')
           if (
@@ -142,10 +157,10 @@ export class UnlikeStore {
               .prepare("SELECT 1 FROM unlike_tasks WHERE accountId=? AND status='running'")
               .get(input.accountId)
           )
-            throw new AppError('BUSY', '已有取消点赞或收藏任务正在运行。')
+            throw new AppError('BUSY', '请先继续或停止当前取消点赞或收藏任务。')
           const ids = [...new Set<string>(input.workIds)]
           if (!ids.length || ids.length > MAX_BATCH_SIZE || (input.mode === 'single' && ids.length !== 1))
-            throw new AppError('INVALID_TARGETS', '单条操作只能选择一条；批量操作一次最多 1000 条。')
+            throw new AppError('INVALID_TARGETS', '单条操作只能选择一条；批量操作一次最多 100 条。')
           const rows = ids.map((id) => {
             if (
               this.db
@@ -158,14 +173,23 @@ export class UnlikeStore {
                 'UNRESOLVED_WRITE',
                 '所选作品存在结果未知的历史请求，请先到任务详情重新核验。'
               )
-            const row = this.db
-              .prepare(
-                `SELECT w.title FROM works w JOIN ${table} a ON a.workId=w.id WHERE a.accountId=? AND w.id=?`
-              )
-              .get(input.accountId, id)
+            const row = this.target(
+              input.accountId,
+              id,
+              source === 'favorites',
+              input.mode === 'single' && input.allowSaved
+            )
             if (!row) throw new AppError('WORK_NOT_FOUND', '部分作品已不在当前本地列表，请刷新选择。')
             return { id, title: String(row.title) }
           })
+          if (
+            this.db
+              .prepare(
+                "SELECT 1 FROM unlike_tasks t WHERE t.accountId=? AND t.status='paused' AND EXISTS (SELECT 1 FROM unlike_items i WHERE i.taskId=t.id AND i.status='pending')"
+              )
+              .get(input.accountId)
+          )
+            throw new AppError('BUSY', '请先继续或停止已暂停的取消点赞或收藏任务。')
           const now = Date.now()
           this.db
             .prepare(
@@ -187,7 +211,9 @@ export class UnlikeStore {
           if (!task.pending) throw new AppError('NO_PENDING', '没有未发送项；结果未知项需要单独核验。')
           if (
             this.db
-              .prepare("SELECT 1 FROM unlike_tasks WHERE accountId=? AND id<>? AND status='running'")
+              .prepare(
+                "SELECT 1 FROM unlike_tasks t WHERE t.accountId=? AND t.id<>? AND (t.status='running' OR (t.status='paused' AND EXISTS (SELECT 1 FROM unlike_items i WHERE i.taskId=t.id AND i.status='pending')))"
+              )
               .get(input.accountId, task.id)
           )
             throw new AppError('BUSY', '请先停止当前任务。')
@@ -213,7 +239,6 @@ export class UnlikeStore {
         return this.transaction(() => {
           const task = this.task(input.accountId, input.taskId)!,
             item = this.item(input.accountId, input.taskId, input.workId)
-          const table = task.source === 'favorites' ? 'saved_items' : 'account_items'
           if (task.status !== 'running' || item.status !== 'pending')
             throw new AppError('TASK_CHANGED', '任务或目标状态已变化，未发送请求。')
           if (
@@ -222,9 +247,7 @@ export class UnlikeStore {
           )
             throw new AppError('IDENTITY_MISMATCH', '操作账号身份已变化。')
           if (
-            !this.db
-              .prepare(`SELECT 1 FROM ${table} WHERE accountId=? AND workId=?`)
-              .get(input.accountId, input.workId)
+            !this.target(input.accountId, input.workId, task.source === 'favorites', task.mode === 'single')
           )
             throw new AppError('WORK_NOT_FOUND', '作品已从本地列表移除，未发送请求。')
           if (

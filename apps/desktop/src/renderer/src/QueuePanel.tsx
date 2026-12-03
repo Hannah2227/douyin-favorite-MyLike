@@ -73,7 +73,7 @@ export function QueuePanel({
       <div className="queue-heading">
         <ListVideo size={17} />
         <h2>
-          {queue.mode === 'shuffle' ? '洗牌列表' : '播放列表'}
+          {queue.mode === 'shuffle' ? '随机播放列表' : '播放列表'}
           <span>{queue.total}</span>
         </h2>
         <button className="quiet" aria-label="收起播放队列" title="关闭播放列表" onClick={close}>

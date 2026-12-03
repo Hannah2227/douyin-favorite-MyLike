@@ -126,7 +126,7 @@ async function probe(file, workerFile, rows) {
     assert.equal(results.overview.total, rows)
     assert.equal(results.overview.overlap, rows / 2)
     results.selection = await call('matchingIds', filter)
-    assert.equal(results.selection.length, 1000)
+    assert.equal(results.selection.length, rows)
     const queue = await call('queueCreate', {
       accountId: 'a',
       source: { type: 'filter', filter: { ...filter, source: 'all' } },

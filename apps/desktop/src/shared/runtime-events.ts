@@ -144,6 +144,7 @@ export const operationLabels: Record<string, string> = {
   folderItems: '收藏夹作品',
   detail: '作品详情',
   unlike: '取消点赞',
+  likeAdd: '点赞作品',
   favoriteRemove: '取消收藏',
   favoriteAdd: '收藏作品',
   favoriteFolderAdd: '加入收藏夹',

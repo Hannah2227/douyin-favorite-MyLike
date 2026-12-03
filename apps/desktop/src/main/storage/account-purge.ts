@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { configureTemporaryStorage } from './sqlite-policy'
+import { hasAccountLocalLibrary } from './local-library'
 import { existsSync, lstatSync, readdirSync, realpathSync, renameSync, unlinkSync } from 'node:fs'
 import { join, relative, isAbsolute, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -20,6 +21,7 @@ export function purgeAccountRows(db: DatabaseSync, accountId: string): void {
     'collection_tasks',
     'checkpoints',
     'playback_queues',
+    ...(hasAccountLocalLibrary(db) ? ['local_members', 'local_items', 'local_folders'] : []),
     'saved_members',
     'saved_items',
     'saved_folders',
@@ -30,7 +32,7 @@ export function purgeAccountRows(db: DatabaseSync, accountId: string): void {
   db.prepare('DELETE FROM accounts WHERE id=?').run(accountId)
   db.prepare('DELETE FROM settings WHERE key=?').run(`runtime:${accountId}`)
   db.prepare('DELETE FROM settings WHERE key=?').run(`collectionTail:${accountId}`)
-  const references = ['account_items', 'saved_items', 'saved_members']
+  const references = ['account_items', 'saved_items', 'saved_members', 'local_items']
     .filter((table) => tables.has(table))
     .map((table) => `NOT EXISTS(SELECT 1 FROM ${table} a WHERE a.workId=works.id)`)
   if (tables.has('playback_items'))

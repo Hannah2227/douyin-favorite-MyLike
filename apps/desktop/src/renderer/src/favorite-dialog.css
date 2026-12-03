@@ -18,6 +18,101 @@
   box-shadow: 0 18px 80px #0008;
   -webkit-app-region: no-drag;
 }
+.local-library-batch {
+  inset: 0;
+  margin: auto;
+}
+.local-library-dialog .favorite-create-form input {
+  width: 100%;
+}
+.local-library-dialog .panel-actions {
+  margin-top: 14px;
+}
+.local-folder-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 24px 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.local-folder-tabs,
+.local-folder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.local-folder-tabs {
+  flex: 1 1 200px;
+}
+.local-folder-actions {
+  margin-left: auto;
+}
+.local-folder-tabs > button,
+.local-folder-actions > button {
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.local-folder-tabs button {
+  max-width: 220px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.local-folder-tabs button:hover,
+.local-folder-tabs button[aria-pressed='true'] {
+  color: var(--text);
+  background: var(--surface2);
+}
+.local-folder-tabs button[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: var(--soft);
+}
+.local-folder-tabs button svg {
+  flex: none;
+}
+.local-folder-tabs button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.local-folder-count {
+  flex-shrink: 0;
+  white-space: nowrap;
+  opacity: 0.8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.local-library-dialog input[type='radio'] {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: #ff6488;
+}
+.local-library-dialog .confirmation-option {
+  font-size: 13px;
+}
+.local-folder-message {
+  margin: 4px 0;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.local-library-dialog .panel-actions .local-remove-work {
+  margin-right: auto;
+}
+.local-managed-folder {
+  cursor: default;
+}
+.local-managed-folder button {
+  flex: none;
+  padding: 6px;
+}
 .favorite-dialog::backdrop {
   background: #0005;
 }

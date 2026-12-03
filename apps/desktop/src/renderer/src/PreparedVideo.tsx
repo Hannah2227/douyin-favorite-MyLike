@@ -4,6 +4,8 @@ const events = {
   click: 'onClick',
   dblclick: 'onDoubleClick',
   loadedmetadata: 'onLoadedMetadata',
+  loadeddata: 'onLoadedData',
+  seeked: 'onSeeked',
   play: 'onPlay',
   playing: 'onPlaying',
   pause: 'onPause',

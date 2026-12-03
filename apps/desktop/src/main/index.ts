@@ -5,13 +5,13 @@ import { resolve, join, sep, isAbsolute, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { commands, type Command } from '../shared/contracts'
 import { CHANNEL, CHANGED, BEFORE_QUIT, QUIT_READY } from '../shared/channels'
-import { Database } from './storage/client'
 import { DouyinEngine } from './douyin/engine'
 import { safeMediaUrl } from './douyin/parse'
-import { Application } from './application'
+import { Application, themeColors } from './application'
 import { AppError, publicError } from './errors'
 import { restoreWindowState } from './window-state'
-import { StorageLocation } from './storage-location'
+import { StorageLocation, StorageUnavailableError } from './storage-location'
+import { openProfileDatabase, recoverStorage } from './storage-recovery'
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'mylike', privileges: { standard: true, secure: true, supportFetchAPI: true } }
@@ -108,9 +108,11 @@ async function chooseStorage(win: BrowserWindow): Promise<null> {
 }
 
 async function bootstrap(): Promise<void> {
-  const db = new Database(join(app.getPath('userData'), 'mylike.sqlite'))
-  await db.ready
-  const preferences = await db.call('appPreferences', {})
+  const directory = app.getPath('userData')
+  const { db, preferences } = await openProfileDatabase(join(directory, 'mylike.sqlite')).catch((error) => {
+    if (error instanceof AppError) throw new StorageUnavailableError(directory, error.message)
+    throw error
+  })
   const remembered = preferences.rememberWindow
     ? restoreWindowState(
         await db.call('windowState', {}),
@@ -165,11 +167,11 @@ async function bootstrap(): Promise<void> {
     show: false,
     title: 'MyLike',
     icon: join(app.getAppPath(), 'assets/icon.png'),
-    backgroundColor: '#000000',
+    backgroundColor: themeColors.dark.color,
     ...(process.platform === 'win32'
       ? {
           titleBarStyle: 'hidden' as const,
-          titleBarOverlay: { color: '#000000', symbolColor: '#f2f2f2', height: 30 }
+          titleBarOverlay: { ...themeColors.dark, height: 30 }
         }
       : {}),
     webPreferences: {
@@ -247,12 +249,23 @@ else {
       return bootstrap()
     })
     .then(() => storage.finish())
-    .catch((error) => {
+    .catch(async (error) => {
       let restored = false
       try {
         restored = storage.restorePrevious()
       } catch {
         // The active path may be unavailable. Keep the recorded location.
+      }
+      if (!restored && error instanceof StorageUnavailableError && process.env.MYLIKE_HEADLESS !== '1') {
+        try {
+          if (await recoverStorage(storage, error)) {
+            app.relaunch()
+            app.exit(0)
+          } else app.exit(1)
+          return
+        } catch (recoveryError) {
+          error = recoveryError
+        }
       }
       if (process.env.MYLIKE_HEADLESS !== '1')
         dialog.showErrorBox(

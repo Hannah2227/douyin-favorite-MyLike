@@ -21,7 +21,7 @@ export function ShuffleDialog({
   const [scope, setScope] = useState<QueueMonths>()
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
-  const [specific, setSpecific] = useState(false)
+  const [allTime, setAllTime] = useState(false)
   const [picked, setPicked] = useState<MonthRange>()
 
   useEffect(() => {
@@ -46,18 +46,24 @@ export function ShuffleDialog({
   const yearOptions = [...new Set(keys.map((key) => Math.floor(key / 100)))]
     .sort((a, b) => b - a)
     .map((year) => ({ value: String(year), label: `${year} 年` }))
-  const range =
-    specific && keys.length ? (picked ?? { from: Math.min(...keys), to: Math.max(...keys) }) : undefined
+  const range = keys.length ? (picked ?? { from: Math.min(...keys), to: Math.max(...keys) }) : undefined
   const reversed = range && range.from > range.to
-  const total = range
-    ? months.reduce((sum, { key, count }) => (key >= range.from && key <= range.to ? sum + count : sum), 0)
-    : (scope?.total ?? 0)
+  const total = allTime
+    ? (scope?.total ?? 0)
+    : range
+      ? months.reduce((sum, { key, count }) => (key >= range.from && key <= range.to ? sum + count : sum), 0)
+      : 0
+  const pickBoundary = (end: keyof MonthRange, value: number) => {
+    if (!range) return
+    setPicked({ ...range, [end]: value })
+    setAllTime(false)
+  }
 
   return (
     <dialog
       ref={dialog}
       className="modal confirm-dialog shuffle-dialog"
-      aria-label="洗牌播放"
+      aria-label="随机播放"
       onClose={close}
     >
       <header className="shuffle-heading">
@@ -65,24 +71,23 @@ export function ShuffleDialog({
           <Shuffle size={20} aria-hidden="true" />
         </span>
         <div>
-          <h2>洗牌播放</h2>
+          <h2>随机播放</h2>
           <p>按作品发布时间选取范围</p>
         </div>
+        <button
+          className="shuffle-mode"
+          type="button"
+          aria-pressed={allTime}
+          disabled={!scope}
+          onClick={() => {
+            setPicked(undefined)
+            setAllTime(true)
+          }}
+        >
+          全部时间
+        </button>
       </header>
       <div className="shuffle-body">
-        <div className="shuffle-modes" role="group" aria-label="播放时间">
-          <button type="button" aria-pressed={!specific} disabled={!scope} onClick={() => setSpecific(false)}>
-            全部时间
-          </button>
-          <button
-            type="button"
-            aria-pressed={specific}
-            disabled={!keys.length}
-            onClick={() => setSpecific(true)}
-          >
-            指定年月
-          </button>
-        </div>
         {error ? (
           <div className="shuffle-read-state">
             <p role="alert">{error}</p>
@@ -113,13 +118,13 @@ export function ShuffleDialog({
                     label={`${label}年份`}
                     value={String(year)}
                     options={yearOptions}
-                    onChange={(value) => setPicked({ ...range, [end]: Number(value) * 100 + month })}
+                    onChange={(value) => pickBoundary(end, Number(value) * 100 + month)}
                   />
                   <Select
                     label={`${label}月份`}
                     value={String(month)}
                     options={monthOptions}
-                    onChange={(value) => setPicked({ ...range, [end]: year * 100 + Number(value) })}
+                    onChange={(value) => pickBoundary(end, year * 100 + Number(value))}
                   />
                 </div>
               )
@@ -135,8 +140,13 @@ export function ShuffleDialog({
           <button type="button" autoFocus onClick={() => dialog.current?.close()}>
             取消
           </button>
-          <button type="button" className="primary" disabled={!total} onClick={() => start(range)}>
-            开始洗牌
+          <button
+            type="button"
+            className="primary"
+            disabled={!total}
+            onClick={() => start(allTime ? undefined : range)}
+          >
+            开始播放
           </button>
         </div>
       </footer>

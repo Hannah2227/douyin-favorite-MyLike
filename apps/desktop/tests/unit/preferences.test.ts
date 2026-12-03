@@ -110,7 +110,10 @@ it('persists application and playback preferences across restart without changin
     })
   })
   expect(store.call('appPreferences', {}).libraryMode).toBe('paged')
-  expect(store.call('playbackPreferences', {}).confirmUnlike).toBe(true)
+  expect(store.call('playbackPreferences', {})).toMatchObject({
+    confirmUnlike: true,
+    confirmLocalRemoval: true
+  })
   store.call('appPreferences', { preferences: { zoom: 1.1, libraryMode: 'scroll' } })
   store.call('playbackPreferences', {
     preferences: playbackPreferencesSchema.parse({
@@ -118,7 +121,8 @@ it('persists application and playback preferences across restart without changin
       seekStep: 30,
       wheelNavigation: false,
       pauseOnBlur: true,
-      confirmUnlike: false
+      confirmUnlike: false,
+      confirmLocalRemoval: false
     })
   })
   store.call('close', undefined)
@@ -136,7 +140,8 @@ it('persists application and playback preferences across restart without changin
     seekStep: 30,
     wheelNavigation: false,
     pauseOnBlur: true,
-    confirmUnlike: false
+    confirmUnlike: false,
+    confirmLocalRemoval: false
   })
   expect(next.call('accounts', undefined)).toHaveLength(1)
   expect(next.call('checkDatabase', {})).toMatchObject({ ok: true, issues: 0 })

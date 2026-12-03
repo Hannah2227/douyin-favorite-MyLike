@@ -9,12 +9,12 @@ export function FavoriteDialog({
   scope,
   close,
   login,
-  saved
+  updateCollected
 }: {
   scope: PlaybackScope & { workId: string }
   close: () => void
   login: () => void
-  saved: () => void
+  updateCollected: (value: boolean) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const mounted = useRef(false),
@@ -38,6 +38,7 @@ export function FavoriteDialog({
     try {
       const next = await call(window.mylike.invoke('favoriteEditor', scope))
       if (!mounted.current || seq !== sequence.current) return
+      updateCollected(next.collected)
       setEditor(next)
       setSelected([])
       setNeedsReload(false)
@@ -74,7 +75,7 @@ export function FavoriteDialog({
         })
       )
       if (mounted.current) {
-        saved()
+        updateCollected(true)
         close()
       }
     } catch (error) {

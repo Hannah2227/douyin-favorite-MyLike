@@ -1,10 +1,7 @@
-import type { Operation } from './page-request'
+import type { Operation, WriteOperation } from './page-request'
 
 export type AccessTarget = {
-  operation: Exclude<
-    Operation,
-    'unlike' | 'favoriteRemove' | 'favoriteAdd' | 'favoriteFolderAdd' | 'favoriteFolderCreate'
-  >
+  operation: Exclude<Operation, WriteOperation>
   parameters: Record<string, string>
 }
 export type AccessEvent =

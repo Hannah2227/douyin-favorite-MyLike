@@ -2,6 +2,7 @@ import { useState, type Dispatch, type SetStateAction } from 'react'
 
 import {
   Activity,
+  LibraryBig,
   LayoutDashboard,
   Heart,
   Star,
@@ -55,6 +56,7 @@ export function Sidebar({ snapshot, tab, setTab, back, busy, account, setAdding,
         {(
           [
             { id: 'dashboard', icon: LayoutDashboard, text: '仪表盘' },
+            { id: 'local', icon: LibraryBig, text: '本地库' },
             { id: 'library', icon: Heart, text: '喜欢' },
             { id: 'favorites', icon: Star, text: '收藏' },
             { id: 'tasks', icon: Activity, text: '任务' },

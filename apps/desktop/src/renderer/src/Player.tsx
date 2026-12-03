@@ -14,8 +14,9 @@ import {
   Maximize,
   Minimize,
   RotateCcw,
-  HeartOff,
+  Heart,
   Star,
+  FolderOpen,
   MessageCircle,
   X
 } from 'lucide-react'
@@ -25,10 +26,12 @@ import { QueuePanel } from './QueuePanel'
 import { CommentsPanel } from './CommentsPanel'
 import { MediaCaption, SeekBar, SpeedMenu, WorkLinkDialog } from './PlayerControls'
 import { PreparedVideo } from './PreparedVideo'
+import { GalleryPhoto } from './GalleryPhoto'
 import './player.css'
 import { usePlayerShortcuts } from './usePlayerShortcuts'
 import { keyLabel, type ShortcutAction } from '../../shared/preferences'
 import { FavoriteDialog } from './FavoriteDialog'
+import { LocalLibraryDialog } from './LocalLibraryDialog'
 import { call } from './api'
 
 type Props = {
@@ -38,7 +41,8 @@ type Props = {
   operationError: string
   clearError: () => void
   login: () => void
-  unlike: () => void
+  like: () => void
+  unlike: (source: 'likes' | 'favorites') => void
   unlikeBusy: boolean
   libraryRevision: number
   queueOpen: boolean
@@ -59,6 +63,7 @@ export function Player({
   operationError,
   clearError,
   login,
+  like,
   unlike,
   unlikeBusy,
   libraryRevision,
@@ -70,12 +75,11 @@ export function Player({
   setClean,
   exit
 }: Props) {
-  const { queue, media, error, unavailable } = playback.view!,
+  const { queue, media, error, unavailable, viewer } = playback.view!,
     work = queue.work,
     scope = playback.key
   const stage = useRef<HTMLElement>(null),
     video = useRef<HTMLVideoElement>(null),
-    poster = useRef<HTMLImageElement>(null),
     music = useRef<HTMLAudioElement>(null)
   const [image, setImage] = useState(queue.position.slide),
     [candidate, setCandidate] = useState(0),
@@ -83,6 +87,8 @@ export function Player({
   const [playing, setPlaying] = useState(!queue.completed && preferences.autoplay),
     [slidePinned, setSlidePinned] = useState(false),
     [liveStill, setLiveStill] = useState(false),
+    [liveFrame, setLiveFrame] = useState(false),
+    [decodedPhoto, setDecodedPhoto] = useState<number | null>(null),
     [ready, setReady] = useState(false),
     [musicTime, setMusicTime] = useState(0),
     [musicDuration, setMusicDuration] = useState(0),
@@ -93,13 +99,31 @@ export function Player({
   const [commentsOpen, setCommentsOpen] = useState(false)
   const [workLinkOpen, setWorkLinkOpen] = useState(false)
   const commentsButton = useRef<HTMLButtonElement>(null)
+  const [localLibraryOpen, setLocalLibraryOpen] = useState(false)
+  const [inLocalLibrary, setInLocalLibrary] = useState(false)
+  const [localNotice, setLocalNotice] = useState('')
+  const showDouyinActions = !queue.source || queue.source === 'likes' || queue.source === 'favorites'
   const [favoriteOpen, setFavoriteOpen] = useState(false),
-    [collected, setCollected] = useState(false)
+    [localCollected, setLocalCollected] = useState(false)
+  const collected = viewer?.collected ?? media?.collected ?? localCollected
+  const liked = viewer?.liked ?? media?.liked ?? (!queue.source || queue.source === 'likes' ? true : null)
   useEffect(() => {
+    if (!showDouyinActions) return
     let current = true
     void call(window.mylike.invoke('favoriteStatus', { accountId: queue.accountId, workId: work.id }))
       .then((state) => {
-        if (current) setCollected(state.collected)
+        if (current) setLocalCollected(state.collected)
+      })
+      .catch(() => {})
+    return () => {
+      current = false
+    }
+  }, [queue.accountId, work.id, libraryRevision, showDouyinActions])
+  useEffect(() => {
+    let current = true
+    void call(window.mylike.invoke('localStatus', { accountId: queue.accountId, workId: work.id }))
+      .then((status) => {
+        if (current) setInLocalLibrary(status.inLibrary)
       })
       .catch(() => {})
     return () => {
@@ -116,6 +140,7 @@ export function Player({
     endedOnce = useRef(queue.completed),
     musicEnded = useRef(false),
     liveHold = useRef<number | null>(null),
+    liveCallback = useRef<{ element: HTMLVideoElement; id: number } | null>(null),
     resumeVideo = useRef(queue.position.seconds)
   const disposed = useRef(new WeakSet<HTMLMediaElement>())
   playingRef.current = playing
@@ -123,6 +148,11 @@ export function Player({
   const gallery = (media?.work.mediaType ?? work.mediaType) === 'gallery',
     slide = media?.images[image],
     source = gallery ? slide?.liveUrl : media?.videos[candidate]
+  const showPhoto = !source || !liveFrame ? decodedPhoto : liveStill && decodedPhoto === image ? image : null
+  const warmPhoto =
+    ready && media?.images.length && (image + 1 < media.images.length || !preferences.continuous)
+      ? (image + 1) % media.images.length
+      : null
   const position = (): PlaybackPosition => {
     if (!media) return queue.position
     return {
@@ -167,9 +197,11 @@ export function Player({
     if (!musicEnded.current) void music.current?.play().catch(() => {})
   }
   const changeSlide = (index: number, manual = false) => {
+    if (index === imageRef.current || !media?.images[index]) return
     if (manual) setSlidePinned(true)
     liveHold.current = null
     setLiveStill(false)
+    setLiveFrame(false)
     elapsed.current = 0
     resumeVideo.current = 0
     setImage(index)
@@ -177,6 +209,22 @@ export function Player({
     setReady(false)
     setMediaError('')
     lastTick.current = performance.now()
+  }
+  const revealLive = (element: HTMLVideoElement) => {
+    if (!gallery || liveHold.current !== null || element.seeking || liveCallback.current) return
+    const reveal = () => {
+      liveCallback.current = null
+      if (
+        video.current !== element ||
+        disposed.current.has(element) ||
+        element.seeking ||
+        liveHold.current !== null
+      )
+        return
+      setLiveFrame(true)
+      setLiveStill(false)
+    }
+    liveCallback.current = { element, id: element.requestVideoFrameCallback(reveal) }
   }
   const end = () => {
     if (endedOnce.current || !playback.isCurrent(scope)) return
@@ -192,6 +240,8 @@ export function Player({
     if (!media) {
       setReady(false)
       setLiveStill(false)
+      setLiveFrame(false)
+      setDecodedPhoto(null)
     }
     musicEnded.current = false
     liveHold.current = null
@@ -218,13 +268,17 @@ export function Player({
     if (element) disposed.current.delete(element)
     return () => {
       if (element) {
+        if (liveCallback.current?.element === element) {
+          element.cancelVideoFrameCallback(liveCallback.current.id)
+          liveCallback.current = null
+        }
         disposed.current.add(element)
         element.pause()
         element.removeAttribute('src')
         element.load()
       }
     }
-  }, [source])
+  }, [source, gallery ? image : 0])
   useEffect(() => {
     const audio = music.current
     return () => {
@@ -345,7 +399,7 @@ export function Player({
     if (queue.source === 'favorites') {
       if (collected) {
         pause()
-        unlike()
+        unlike('favorites')
       }
       return
     }
@@ -385,6 +439,11 @@ export function Player({
     const rates = [0.75, 1, 1.25, 1.5, 1.75, 2]
     updatePreferences({ speed: rates.find((rate) => rate > preferences.speed) ?? rates[0]! })
   }
+  const cancelLike = () => {
+    if (!showDouyinActions || !liked || unlikeBusy) return
+    pause()
+    unlike('likes')
+  }
   usePlayerShortcuts(
     preferences.shortcuts,
     {
@@ -404,12 +463,7 @@ export function Player({
       mute: toggleMute,
       original: toggleComments,
       favorite: openFavorite,
-      unlike: () => {
-        if ((!queue.source || queue.source === 'likes') && !unlikeBusy) {
-          pause()
-          unlike()
-        }
-      }
+      unlike: cancelLike
     },
     stage,
     back,
@@ -503,7 +557,7 @@ export function Player({
           )}
           {source && !mediaError && (
             <PreparedVideo
-              key={source}
+              key={gallery ? `${image}:${source}` : source}
               videoRef={video}
               element={!gallery && candidate === 0 ? playback.view?.prepared : undefined}
               volume={preferences.volume}
@@ -511,7 +565,7 @@ export function Player({
               src={source}
               className={liveStill ? 'live-resting' : undefined}
               aria-label="当前视频"
-              aria-hidden={gallery && liveStill}
+              aria-hidden={gallery && showPhoto !== null}
               onClick={() => (playingRef.current ? pause() : play())}
               onDoubleClick={fullscreen}
               autoPlay={playing && !queue.completed}
@@ -529,8 +583,14 @@ export function Player({
                     Number.isFinite(element.duration) ? Math.max(0, element.duration - 0.05) : seekTo
                   )
                 setVideoTime(seconds(element.currentTime))
-                setReady(true)
+                if (gallery) revealLive(element)
+                else setReady(true)
               }}
+              onLoadedData={({ currentTarget }) => {
+                if (gallery) setReady(true)
+                revealLive(currentTarget)
+              }}
+              onSeeked={({ currentTarget }) => revealLive(currentTarget)}
               onPlay={() => {
                 if (!playback.isCurrent(scope) || queue.completed) {
                   video.current?.pause()
@@ -538,7 +598,7 @@ export function Player({
                 }
                 if (!playingRef.current) play()
               }}
-              onPlaying={() => setLiveStill(false)}
+              onPlaying={({ currentTarget }) => revealLive(currentTarget)}
               onPause={(event) => {
                 if (gallery && (event.currentTarget.ended || liveHold.current !== null)) return
                 if (!disposed.current.has(event.currentTarget) && playingRef.current) pause()
@@ -556,8 +616,7 @@ export function Player({
                 if (gallery && event.currentTarget === video.current) {
                   liveHold.current = 2
                   lastTick.current = performance.now()
-                  if (poster.current?.complete && poster.current.naturalWidth > 0) setLiveStill(true)
-                  else event.currentTarget.currentTime = 0
+                  setLiveStill(decodedPhoto === image)
                 } else if (!gallery && preferences.continuous) end()
               }}
               onError={() => {
@@ -572,38 +631,41 @@ export function Player({
               }}
             />
           )}
-          {source && gallery && slide && (
-            <img
-              key={slide.url}
-              ref={poster}
-              className={`gallery-image live-poster${liveStill ? ' is-visible' : ''}`}
-              src={slide.url}
-              alt={`实况第 ${image + 1} 张静态照片`}
-              aria-hidden={!liveStill}
-              onClick={() => (playingRef.current ? pause() : play())}
-              onDoubleClick={fullscreen}
-              onLoad={() => {
-                if (liveHold.current !== null) setLiveStill(true)
-              }}
-              onError={() => {
-                setLiveStill(false)
-                if (liveHold.current !== null && video.current) video.current.currentTime = 0
-              }}
-            />
-          )}
-          {!source && slide && (
-            <img
-              className="gallery-image"
-              src={slide.url}
-              alt={`图集第 ${image + 1} 张`}
-              onClick={() => (playingRef.current ? pause() : play())}
-              onLoad={() => setReady(true)}
-              onError={() => {
-                setMediaError('图片未能加载，请刷新地址重试。')
-                pause()
-              }}
-            />
-          )}
+          {gallery &&
+            [...new Set([image, warmPhoto, decodedPhoto])].map((index) => {
+              if (index === null) return null
+              const photo = media?.images[index]
+              if (!photo) return null
+              return (
+                <GalleryPhoto
+                  key={`${index}:${photo.url}`}
+                  url={photo.url}
+                  label={photo.liveUrl ? `实况第 ${index + 1} 张静态照片` : `图集第 ${index + 1} 张`}
+                  visible={showPhoto === index}
+                  live={!!source && (index === image || index === decodedPhoto)}
+                  toggle={() => (playingRef.current ? pause() : play())}
+                  fullscreen={fullscreen}
+                  report={
+                    index === image
+                      ? (state) => {
+                          if (state === 'ready') {
+                            setDecodedPhoto(index)
+                            if (!source) setReady(true)
+                            else if (liveHold.current !== null && liveHold.current > 1.5) {
+                              liveHold.current = 2
+                              lastTick.current = performance.now()
+                              setLiveStill(true)
+                            }
+                          } else if (state === 'error' && !source) {
+                            setMediaError('图片未能加载，请刷新地址重试。')
+                            pause()
+                          }
+                        }
+                      : undefined
+                  }
+                />
+              )
+            })}
           {media?.music && gallery && (
             <audio
               key={media.music}
@@ -768,7 +830,7 @@ export function Player({
             </span>
             <span
               className="player-queue-position"
-              title={queue.mode === 'shuffle' ? '洗牌播放' : '播放位置'}
+              title={queue.mode === 'shuffle' ? '随机播放' : '播放位置'}
             >
               {queue.index + 1} / {queue.total}
             </span>
@@ -781,6 +843,7 @@ export function Player({
             )}
             <label className="continuous-control" title={hint('continuous', '关闭时循环当前作品')}>
               <input
+                className="toggle-switch"
                 type="checkbox"
                 checked={preferences.continuous}
                 onChange={(event) => updatePreferences({ continuous: event.target.checked })}
@@ -789,6 +852,7 @@ export function Player({
             </label>
             <label className="clean-control" title={hint('clean', '清屏 / 退出清屏')}>
               <input
+                className="toggle-switch"
                 type="checkbox"
                 checked={clean}
                 onChange={(event) => {
@@ -800,6 +864,20 @@ export function Player({
             </label>
             <button
               type="button"
+              className={inLocalLibrary ? 'local-library-control is-saved' : 'local-library-control'}
+              aria-label={inLocalLibrary ? '管理本地归类' : '加入本地库'}
+              aria-haspopup="dialog"
+              title={inLocalLibrary ? '已在本地库，管理文件夹' : '加入本地库'}
+              onClick={() => {
+                pause()
+                setLocalNotice('')
+                setLocalLibraryOpen(true)
+              }}
+            >
+              <FolderOpen size={19} />
+            </button>
+            <button
+              type="button"
               aria-label="抖音作品链接"
               aria-haspopup="dialog"
               title="抖音作品链接"
@@ -809,40 +887,48 @@ export function Player({
                 <path d="M13 4.5a1 1 0 0 1 1.7-.7l7.1 7.1a1 1 0 0 1 0 1.4l-7.1 7.1a1 1 0 0 1-1.7-.7v-3.2c-4.7.1-7.7 1.4-10.5 4.1-.5.5-1.3.1-1.2-.6C2.5 13 6.2 8.6 13 8.1V4.5Z" />
               </svg>
             </button>
-            {(!queue.source || queue.source === 'likes' || queue.source === 'favorites') && (
-              <button
-                className={`favorite-control${collected ? ' is-collected' : ''}`}
-                aria-label={queue.source === 'favorites' ? '取消当前收藏' : '收藏当前作品'}
-                aria-pressed={collected}
-                title={hint(
-                  'favorite',
-                  queue.source === 'favorites'
-                    ? collected
-                      ? '取消当前收藏（需确认）'
-                      : '已取消收藏'
-                    : collected
-                      ? '已收藏，添加至收藏夹'
-                      : '收藏 / 选择收藏夹'
-                )}
-                disabled={unlikeBusy || (queue.source === 'favorites' && !collected)}
-                onClick={openFavorite}
-              >
-                <Star size={19} fill="currentColor" />
-              </button>
-            )}
-            {(!queue.source || queue.source === 'likes') && (
-              <button
-                className="unlike-control"
-                aria-label="取消当前点赞"
-                title={hint('unlike', preferences.confirmUnlike ? '取消当前点赞（需确认）' : '取消当前点赞')}
-                disabled={unlikeBusy}
-                onClick={() => {
-                  pause()
-                  unlike()
-                }}
-              >
-                <HeartOff size={19} />
-              </button>
+            {showDouyinActions && (
+              <>
+                <button
+                  className={`favorite-control${collected ? ' is-collected' : ''}`}
+                  aria-label={queue.source === 'favorites' ? '取消当前收藏' : '收藏当前作品'}
+                  aria-pressed={collected}
+                  title={hint(
+                    'favorite',
+                    queue.source === 'favorites'
+                      ? collected
+                        ? '取消当前收藏（需确认）'
+                        : '已取消收藏'
+                      : collected
+                        ? '已收藏，添加至收藏夹'
+                        : '收藏 / 选择收藏夹'
+                  )}
+                  disabled={unlikeBusy || (queue.source === 'favorites' && !collected)}
+                  onClick={openFavorite}
+                >
+                  <Star size={19} fill="currentColor" />
+                </button>
+                <button
+                  type="button"
+                  className={`like-control${liked === null ? ' is-unknown' : liked ? ' is-liked' : ''}`}
+                  aria-label={liked === null ? '点赞状态未取得' : liked ? '取消当前点赞' : '点赞当前作品'}
+                  aria-pressed={liked ?? undefined}
+                  title={
+                    liked === null
+                      ? '抖音没有返回点赞状态'
+                      : liked
+                        ? hint(
+                            'unlike',
+                            preferences.confirmUnlike ? '取消当前点赞（需确认）' : '取消当前点赞'
+                          )
+                        : '点赞当前作品'
+                  }
+                  disabled={unlikeBusy || liked === null}
+                  onClick={liked ? cancelLike : like}
+                >
+                  <Heart size={19} fill="currentColor" />
+                </button>
+              </>
             )}
             <button
               ref={commentsButton}
@@ -895,6 +981,31 @@ export function Player({
         </div>
       </footer>
       {workLinkOpen && <WorkLinkDialog workId={work.id} close={() => setWorkLinkOpen(false)} />}
+      {localLibraryOpen && (
+        <LocalLibraryDialog
+          accountId={queue.accountId}
+          workIds={[work.id]}
+          editFolders
+          confirmRemoval={preferences.confirmLocalRemoval}
+          close={() => setLocalLibraryOpen(false)}
+          saved={() => {
+            setInLocalLibrary(true)
+            setLocalNotice('已保存到本地库')
+            setLocalLibraryOpen(false)
+          }}
+          removed={(skipConfirmation) => {
+            if (skipConfirmation) updatePreferences({ confirmLocalRemoval: false })
+            setInLocalLibrary(false)
+            setLocalNotice('已从本地库移除')
+            setLocalLibraryOpen(false)
+          }}
+        />
+      )}
+      {localNotice && (
+        <span className="local-save-status" role="status">
+          {localNotice}
+        </span>
+      )}
       {favoriteOpen && (
         <FavoriteDialog
           scope={{
@@ -905,7 +1016,7 @@ export function Player({
           }}
           close={() => setFavoriteOpen(false)}
           login={login}
-          saved={() => setCollected(true)}
+          updateCollected={(collected) => playback.updateViewer(queue.accountId, work.id, { collected })}
         />
       )}
     </section>

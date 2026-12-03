@@ -1,7 +1,14 @@
+:root[data-theme='dark'] .player-shell {
+  --player-bg: var(--bg);
+  --player-panel: var(--surface);
+  --player-raised: var(--surface2);
+  --player-line: var(--line);
+  --player-stage: radial-gradient(ellipse at center, var(--surface2) 0%, var(--surface) 50%, var(--bg) 85%);
+}
 .player-view {
-  --surface: #202024;
-  --surface2: #28282d;
-  --line: #ffffff18;
+  --surface: var(--player-panel, #202024);
+  --surface2: var(--player-raised, #28282d);
+  --line: var(--player-line, #ffffff18);
   --text: #f5f5f7;
   --muted: #a3a3ad;
   --accent: #fe2c55;
@@ -13,7 +20,7 @@
   overflow: hidden;
   container: player / inline-size;
   flex-direction: column;
-  background: #111113;
+  background: var(--player-bg, #111113);
   color: var(--text);
   color-scheme: dark;
 }
@@ -24,7 +31,7 @@
   display: flex;
   min-width: 0;
   min-height: 0;
-  background: #111113;
+  background: var(--player-bg, #111113);
   opacity: 0;
   transform: translateY(4px);
   visibility: hidden;
@@ -104,12 +111,12 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: radial-gradient(ellipse at center, #26262b 0%, #17171a 50%, #111113 85%);
+  background: var(--player-stage, radial-gradient(ellipse at center, #26262b 0%, #17171a 50%, #111113 85%));
 }
 .video-surface,
 .stage > video,
 .video-surface > video,
-.gallery-image {
+.gallery-photo {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -130,20 +137,25 @@
 .video-surface > video {
   display: block;
   transform: translateZ(0);
-  transition: opacity 0.1s ease;
 }
 .video-surface > video.live-resting {
-  opacity: 0;
   pointer-events: none;
 }
-.live-poster {
+.gallery-photo {
   z-index: 1;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.1s ease;
 }
-.live-poster.is-visible {
+.gallery-photo.live-poster {
+  transition:
+    opacity 0.1s ease,
+    visibility 0s linear 0.1s;
+}
+.gallery-photo.is-visible {
   opacity: 1;
+  visibility: visible;
+  transition-delay: 0s;
   pointer-events: auto;
 }
 .stage-play {
@@ -248,8 +260,8 @@
   z-index: 3;
   flex-shrink: 0;
   padding: 3px 12px 8px;
-  background: #111113;
-  border-top: 1px solid #ffffff08;
+  background: var(--player-bg, #111113);
+  border-top: 1px solid var(--player-line, #ffffff08);
 }
 .seek-bar {
   position: absolute;
@@ -414,7 +426,7 @@
   background: #ffffff12;
   color: white;
 }
-.playback-controls button[aria-pressed='true'] {
+.playback-controls button[aria-pressed='true']:where(:not(.like-control)) {
   color: white;
   background: #ffffff18;
 }
@@ -431,8 +443,22 @@
   width: 17px;
   height: 17px;
 }
-.playback-controls .unlike-control {
-  color: #ff6683;
+.local-save-status {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.playback-controls .like-control {
+  color: #fff;
+}
+.playback-controls button.local-library-control.is-saved,
+.playback-controls button.like-control.is-liked {
+  color: #ff4e59;
+}
+.playback-controls .like-control.is-unknown {
+  color: #a5a5ab;
 }
 .playback-controls .favorite-control.is-collected {
   color: #ffcd58;
@@ -468,7 +494,7 @@
   gap: 4px;
   padding: 10px;
   border-radius: 16px;
-  background: #26262f;
+  background: var(--player-raised, #26262f);
   box-shadow: 0 6px 30px #0005;
 }
 .playback-controls .speed-menu button {
@@ -496,9 +522,13 @@
 .player-footer .continuous-control {
   margin-left: 5px;
 }
-.player-footer input[type='checkbox'] {
-  width: auto;
-  accent-color: white;
+.player-footer .toggle-switch {
+  --switch-track: #ffffff36;
+  --switch-width: 30px;
+  --switch-height: 18px;
+  --switch-thumb: 12px;
+  flex-shrink: 0;
+  margin: 0;
 }
 .player-view.is-clean .player-heading,
 .player-view.is-clean .player-notice,
@@ -553,7 +583,7 @@
   flex-direction: column;
   border: 1px solid #ffffff15;
   border-radius: 14px;
-  background: #1c1c22f5;
+  background: var(--player-panel, #1c1c22f5);
   backdrop-filter: blur(20px);
   box-shadow: 0 8px 40px #0008;
   overflow: hidden;

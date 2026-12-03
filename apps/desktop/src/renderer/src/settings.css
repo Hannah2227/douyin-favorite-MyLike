@@ -35,6 +35,9 @@
 .settings-search:focus-within {
   border-color: var(--accent);
 }
+.settings-search input::-webkit-search-cancel-button {
+  display: none;
+}
 .settings-search input:focus-visible {
   outline: none;
 }
@@ -153,37 +156,6 @@
   accent-color: var(--accent);
   width: 120px;
   padding: 0;
-}
-.setting-switch {
-  appearance: none;
-  width: 34px;
-  height: 20px;
-  padding: 0;
-  border: 1px solid var(--line);
-  background: var(--line);
-  border-radius: 20px;
-  position: relative;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-.setting-switch::after {
-  content: '';
-  position: absolute;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #fff;
-  top: 2px;
-  left: 2px;
-  box-shadow: 0 1px 3px #0003;
-  transition: transform 0.15s;
-}
-.setting-switch:checked {
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.setting-switch:checked::after {
-  transform: translateX(14px);
 }
 .settings-content .settings-description {
   color: var(--muted);

@@ -5,27 +5,33 @@ import {
   ChevronRight,
   ArrowDownToLine,
   Heart,
-  ImageIcon,
   LoaderCircle,
   LogIn,
   Play,
   Plus,
   X,
   CheckSquare,
+  FolderOpen,
   Trash2,
+  Copy,
+  FolderInput,
   Shuffle
 } from 'lucide-react'
-import { MAX_BATCH_SIZE, type Account, type Work, type QueueState } from '../../shared/contracts'
+import type { Account, LocalTransfer, Work, QueueState } from '../../shared/contracts'
 import type { Library } from './useLibrary'
 import { Select } from './Select'
 import { useDragSelection } from './useDragSelection'
 import { CoverArtwork } from './CoverArtwork'
+import { WorkTypeBadge } from './WorkTypeBadge'
 
 type Props = {
   header: ReactNode
   rebuildLikedOrder?: () => void
   rebuildBusy: boolean
   readOnly?: boolean
+  local?: boolean
+  addToLocal?: () => void
+  transferLocal?: (mode: LocalTransfer['mode']) => void
   exportMobileLibrary?: () => void
   library: Library
   account: Account | undefined
@@ -37,8 +43,8 @@ type Props = {
   setAdding: Dispatch<SetStateAction<boolean>>
   selectAll: () => void
   invertSelection: () => void
-  remove: () => void
-  unlike: () => void
+  remove?: () => void
+  unlike?: () => void
   shuffle: () => void
   resume: QueueState | null
   continuePlayback: () => void
@@ -49,6 +55,9 @@ export function LibraryView({
   header,
   rebuildLikedOrder,
   rebuildBusy,
+  local = false,
+  addToLocal,
+  transferLocal,
   readOnly = false,
   exportMobileLibrary,
   account,
@@ -84,12 +93,13 @@ export function LibraryView({
     selection,
     pendingChanges
   } = library
-  const { author, year: activeYear, month } = library.filter
+  const { year: activeYear, month } = library.filter
   const years =
     typeof activeYear === 'number' && !page.years.includes(activeYear)
       ? [activeYear, ...page.years]
       : page.years
-  const filtered = !!(search || type !== 'all' || author || activeYear || month)
+  const hasScope = !local || !!library.folderId
+  const filtered = hasScope && !!(search || type !== 'all' || activeYear || month)
   const connected = !!account?.lastVerifiedAt
   const dragSelection = useDragSelection(
     selection.enabled && !busy && !querying,
@@ -119,130 +129,141 @@ export function LibraryView({
               </button>
             </div>
           )}
-          <div className="filter-bar">
-            <div className="segmented">
-              {(['all', 'video', 'gallery'] as const).map((value, i) => (
-                <button
-                  key={value}
-                  aria-pressed={type === value}
-                  className={type === value ? 'selected' : ''}
-                  onClick={() => setType(value)}
-                >
-                  {['全部内容', '视频', '图集'][i]}
+          {hasScope && (
+            <div className="filter-bar">
+              <div className="segmented">
+                {(['all', 'video', 'gallery'] as const).map((value, i) => (
+                  <button
+                    key={value}
+                    aria-pressed={type === value}
+                    className={type === value ? 'selected' : ''}
+                    onClick={() => setType(value)}
+                  >
+                    {['全部内容', '视频', '图集'][i]}
+                  </button>
+                ))}
+              </div>
+              <div className="range-play-actions">
+                <button className="primary" disabled={!page.total || querying || busy} onClick={shuffle}>
+                  <Shuffle size={14} />
+                  {selection.ids.size ? '随机播放所选' : '随机播放'}
                 </button>
-              ))}
-            </div>
-            {author && (
-              <button
-                className="author-filter"
-                aria-label={`清除作者筛选：${author}`}
-                onClick={library.clearAuthor}
-              >
-                <span>作者：{author}</span>
-                <X size={14} />
-              </button>
-            )}
-            <div className="range-play-actions">
-              <button disabled={!page.total || querying || busy} onClick={shuffle}>
-                <Shuffle size={14} />
-                {selection.ids.size ? '洗牌所选' : '洗牌播放'}
-              </button>
-            </div>
-            <Select
-              label="年份筛选"
-              disabled={sort === 'liked' || (!!page.yearsUnavailable && year === null)}
-              value={String(activeYear ?? '')}
-              options={[
-                { value: '', label: '全部年份' },
-                ...years.map((y) => ({ value: String(y), label: `${y} 年` })),
-                ...(!readOnly ? [{ value: 'unknown', label: '未知年份' }] : [])
-              ]}
-              onChange={(value) => setYear(value === 'unknown' ? value : value ? Number(value) : null)}
-            />
-            <Select
-              label="月份筛选"
-              disabled={sort === 'liked' || activeYear === 'unknown'}
-              value={String(month ?? '')}
-              options={[
-                { value: '', label: '全部月份' },
-                ...Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 月` }))
-              ]}
-              onChange={(value) => setMonth(value ? Number(value) : null)}
-            />
-            {!readOnly && (
+              </div>
               <Select
-                label="排序方式"
-                value={sort}
+                label="年份筛选"
+                disabled={sort === 'liked' || (!!page.yearsUnavailable && year === null)}
+                value={String(activeYear ?? '')}
                 options={[
-                  { value: 'published', label: '按发布时间' },
-                  { value: 'liked', label: '按点赞时间' }
+                  { value: '', label: '全部年份' },
+                  ...years.map((y) => ({ value: String(y), label: `${y} 年` })),
+                  ...(!readOnly ? [{ value: 'unknown', label: '未知年份' }] : [])
                 ]}
-                onChange={(value) => setSort(value === 'liked' ? 'liked' : 'published')}
+                onChange={(value) => setYear(value === 'unknown' ? value : value ? Number(value) : null)}
               />
-            )}
-          </div>
-        </div>
-        <div className="library-list-toolbar" ref={library.toolbar}>
-          <div className="list-caption">
-            <span>
-              {querying
-                ? '正在查询…'
-                : library.loadError && !page.items.length
-                  ? '读取失败'
-                  : `${page.total} 条内容`}
-            </span>
-            <div className="list-actions">
-              {exportMobileLibrary && (
-                <button disabled={busy} onClick={exportMobileLibrary}>
-                  <ArrowDownToLine size={15} />
-                  导出清单
-                </button>
-              )}
-              <button
-                disabled={!page.total || busy}
-                onClick={selection.enabled ? selection.clear : selection.enable}
-              >
-                <CheckSquare size={15} />
-                {selection.enabled ? '退出选择' : '批量选择'}
-              </button>
-            </div>
-          </div>
-          {selection.enabled && (
-            <div className="batch-bar" aria-label="批量操作">
-              <strong aria-live="polite">已选 {selection.ids.size} 条</strong>
-              <button disabled={busy || querying} onClick={selectAll}>
-                {page.total > MAX_BATCH_SIZE ? `选择前 ${MAX_BATCH_SIZE} 条` : '选择全部筛选结果'}
-              </button>
-              <button
-                disabled={busy || querying || !page.total}
-                title={`选中当前筛选结果中未选的作品，最多 ${MAX_BATCH_SIZE} 条`}
-                onClick={invertSelection}
-              >
-                反选
-              </button>
-              <button disabled={!selection.ids.size || busy} onClick={selection.clear}>
-                清空选择
-              </button>
+              <Select
+                label="月份筛选"
+                disabled={sort === 'liked' || activeYear === 'unknown'}
+                value={String(month ?? '')}
+                options={[
+                  { value: '', label: '全部月份' },
+                  ...Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 月` }))
+                ]}
+                onChange={(value) => setMonth(value ? Number(value) : null)}
+              />
               {!readOnly && (
-                <button disabled={!selection.ids.size || mutationBusy} onClick={remove}>
-                  <Trash2 size={14} />
-                  删除本地条目
-                </button>
-              )}
-              {pendingChanges && <span>内容有更新，清空选择后刷新。</span>}
-              <button
-                className="danger-button"
-                disabled={!selection.ids.size || selection.ids.size > MAX_BATCH_SIZE || mutationBusy}
-                onClick={unlike}
-              >
-                {readOnly ? '取消抖音收藏' : '取消抖音点赞'}
-              </button>
-              {selection.ids.size > MAX_BATCH_SIZE && (
-                <span>一次最多 {MAX_BATCH_SIZE} 条，请缩小选择范围。</span>
+                <Select
+                  label="排序方式"
+                  value={sort}
+                  options={[
+                    { value: 'published', label: '按发布时间' },
+                    { value: 'liked', label: '按点赞时间' }
+                  ]}
+                  onChange={(value) => setSort(value === 'liked' ? 'liked' : 'published')}
+                />
               )}
             </div>
           )}
         </div>
+        {hasScope && (
+          <div className="library-list-toolbar" ref={library.toolbar}>
+            <div className="list-caption">
+              <span>
+                {querying
+                  ? '正在查询…'
+                  : library.loadError && !page.items.length
+                    ? '读取失败'
+                    : `${page.total} 条内容`}
+              </span>
+              <div className="list-actions">
+                {exportMobileLibrary && (
+                  <button disabled={busy} onClick={exportMobileLibrary}>
+                    <ArrowDownToLine size={15} />
+                    导出清单
+                  </button>
+                )}
+                <button
+                  disabled={!page.total || busy}
+                  onClick={selection.enabled ? selection.clear : selection.enable}
+                >
+                  <CheckSquare size={15} />
+                  {selection.enabled ? '退出选择' : '批量选择'}
+                </button>
+              </div>
+            </div>
+            {selection.enabled && (
+              <div className="batch-bar" aria-label="批量操作">
+                <strong aria-live="polite">已选 {selection.ids.size} 条</strong>
+                <button disabled={busy || querying} onClick={selectAll}>
+                  选择全部筛选结果
+                </button>
+                <button
+                  disabled={busy || querying || !page.total}
+                  title="选中当前筛选结果中未选的作品"
+                  onClick={invertSelection}
+                >
+                  反选
+                </button>
+                <button disabled={!selection.ids.size || busy} onClick={selection.clear}>
+                  清空选择
+                </button>
+                {addToLocal && (
+                  <button disabled={!selection.ids.size || busy} onClick={addToLocal}>
+                    <FolderOpen size={15} />
+                    加入本地库
+                  </button>
+                )}
+                {transferLocal && (
+                  <>
+                    <button disabled={!selection.ids.size || busy} onClick={() => transferLocal('move')}>
+                      <FolderInput size={15} />
+                      移动到
+                    </button>
+                    <button disabled={!selection.ids.size || busy} onClick={() => transferLocal('copy')}>
+                      <Copy size={15} />
+                      复制到
+                    </button>
+                  </>
+                )}
+                {remove && (
+                  <button disabled={!selection.ids.size || busy} onClick={remove}>
+                    <Trash2 size={14} />
+                    {library.folderId ? '移出此文件夹' : '从本地库移除'}
+                  </button>
+                )}
+                {pendingChanges && <span>内容有更新，清空选择后刷新。</span>}
+                {unlike && (
+                  <button
+                    className="danger-button"
+                    disabled={!selection.ids.size || mutationBusy}
+                    onClick={unlike}
+                  >
+                    {readOnly ? '取消抖音收藏' : '取消抖音点赞'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div className="library-grid-area" ref={library.gridArea}>
           {sort !== 'liked' && page.yearsUnavailable && !library.loadError && (
             <div className="library-load-error" role="status" aria-label="年份筛选提示">
@@ -284,28 +305,36 @@ export function LibraryView({
               <h2>
                 {filtered
                   ? '没有匹配内容'
-                  : collection.running
-                    ? '正在收录内容'
-                    : connected
-                      ? readOnly
-                        ? '开始收录收藏'
-                        : '开始收录喜欢'
-                      : account
-                        ? '暂无内容'
-                        : '添加账号'}
+                  : local && account
+                    ? library.folderId
+                      ? '这个文件夹还没有作品'
+                      : '还没有本地文件夹'
+                    : collection.running
+                      ? '正在收录内容'
+                      : connected
+                        ? readOnly
+                          ? '开始收录收藏'
+                          : '开始收录喜欢'
+                        : account
+                          ? '暂无内容'
+                          : '添加账号'}
               </h2>
               <p>
                 {account
                   ? filtered
                     ? '试试其他关键词或筛选条件。'
-                    : collection.running
-                      ? '作品将陆续出现在这里，采集途中也可以观看已收录的视频。'
-                      : connected
-                        ? `${readOnly ? '点击“向下采集”，收录收藏作品和收藏夹。' : '点击上方“向下采集”，收录喜欢的作品。'}\n采集途中也可以观看已收录的视频。`
-                        : '登录抖音后开始采集。'
+                    : local
+                      ? library.folderId
+                        ? '可从喜欢或收藏中选择作品加入这个文件夹。'
+                        : '新建文件夹后即可添加作品。'
+                      : collection.running
+                        ? '作品将陆续出现在这里，采集途中也可以观看已收录的视频。'
+                        : connected
+                          ? `${readOnly ? '点击“向下采集”，收录收藏作品和收藏夹。' : '点击上方“向下采集”，收录喜欢的作品。'}\n采集途中也可以观看已收录的视频。`
+                          : '登录抖音后开始采集。'
                   : '添加抖音账号后开始采集。'}
               </p>
-              {(!collection.running || filtered) && (
+              {(!local || !account || filtered) && (!collection.running || filtered) && (
                 <button
                   className="primary"
                   disabled={filtered ? busy : busy || collection.busy}
@@ -379,14 +408,7 @@ export function LibraryView({
                           >
                             <div className="cover">
                               <CoverArtwork url={work.coverUrl} />
-                              <span className="type-badge">
-                                {work.mediaType === 'gallery' ? (
-                                  <ImageIcon size={12} />
-                                ) : (
-                                  <Play size={11} fill="currentColor" />
-                                )}
-                                {work.isLive ? '实况' : work.mediaType === 'gallery' ? '图集' : '视频'}
-                              </span>
+                              <WorkTypeBadge mediaType={work.mediaType} isLive={work.isLive} />
                               <span className="play-hover">
                                 <Play size={24} fill="currentColor" />
                               </span>
