@@ -3,6 +3,7 @@ import type { Account } from '../../shared/contracts'
 import { accountLabel } from '../../shared/account-label'
 import { ConfirmDialog } from './ConfirmDialog'
 import { call, type Perform } from './api'
+import { useBrand } from './brand'
 import { removeBrowse } from './library-browse'
 
 export function AccountManagementDialog({
@@ -22,6 +23,7 @@ export function AccountManagementDialog({
 }) {
   const [name, setName] = useState(account.name)
   const [error, setError] = useState('')
+  const { t } = useBrand()
   const rename = mode === 'rename'
   return (
     <ConfirmDialog
@@ -64,11 +66,13 @@ export function AccountManagementDialog({
             maxLength={40}
             onChange={(event) => setName(event.target.value)}
           />
-          <small>只修改本地名称，抖音昵称保持不变。</small>
+          <small>{t('只修改本地名称，抖音昵称保持不变。')}</small>
         </label>
       ) : (
         <p>
-          将清除这个账号的本地内容、任务、播放记录、登录态和缓存，并从应用历史备份中清除该账号记录。共享本地库和其他账号的数据都会保留，抖音上的点赞和收藏保持原状。此操作无法通过应用内备份恢复。
+          {t(
+            '将清除这个账号的本地内容、任务、播放记录、登录态和缓存，并从应用历史备份中清除该账号记录。共享本地库和其他账号的数据都会保留，抖音上的点赞和收藏保持原状。此操作无法通过应用内备份恢复。'
+          )}
         </p>
       )}
       {error && (

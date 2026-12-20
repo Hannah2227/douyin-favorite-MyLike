@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from 'react'
 import { Heart, Plus, X } from 'lucide-react'
 
 import { call, type Perform } from './api'
+import { useBrand } from './brand'
 
 type Props = {
   busy: boolean
@@ -13,13 +14,14 @@ type Props = {
   perform: Perform
 }
 export function AccountDialog({ busy, name, setName, setAdding, setNotice, perform }: Props) {
+  const { t } = useBrand()
   return (
     <div className="modal-backdrop">
       <form
         className="modal"
         role="dialog"
         aria-modal="true"
-        aria-label="添加抖音账号"
+        aria-label={t('添加抖音账号')}
         onSubmit={(e) => {
           e.preventDefault()
           void perform('添加账号', async () => {
@@ -36,8 +38,8 @@ export function AccountDialog({ busy, name, setName, setAdding, setNotice, perfo
         <div className="modal-icon">
           <Heart size={25} />
         </div>
-        <h2>添加抖音账号</h2>
-        <p>先给账号取一个本地名称，登录后会显示抖音昵称。</p>
+        <h2>{t('添加抖音账号')}</h2>
+        <p>{t('先给账号取一个本地名称，登录后会显示抖音昵称。')}</p>
         <label>
           账号名称
           <input
@@ -46,7 +48,7 @@ export function AccountDialog({ busy, name, setName, setAdding, setNotice, perfo
             maxLength={40}
             required
             value={name}
-            placeholder="例如：我的抖音"
+            placeholder={t('例如：我的抖音')}
             onChange={(e) => setName(e.target.value)}
           />
         </label>

@@ -22,6 +22,7 @@ import { DataPanel } from './DataPanel'
 import { Select } from './Select'
 import { ConfirmDialog } from './ConfirmDialog'
 import { SearchField } from './SearchField'
+import { useBrand } from './brand'
 import './settings.css'
 
 type Props = {
@@ -57,7 +58,7 @@ const groups = [
         .map((a) => a.label)
         .join(' ')
   },
-  { id: 'account', title: '账号', icon: User, keywords: '账号 抖音 名称 改名 删除' },
+  { id: 'account', title: '账号', icon: User, keywords: '账号 抖音 快手 名称 改名 删除' },
   {
     id: 'storage',
     title: '数据与存储',
@@ -107,6 +108,7 @@ export function SettingsPanel({
   const [search, setSearch] = useState(''),
     [active, setActive] = useState('general'),
     [reset, setReset] = useState<'general' | 'playback' | 'shortcuts' | null>(null)
+  const { t } = useBrand()
   const application = snapshot?.appPreferences ?? appPreferencesSchema.parse({})
   const updateApplication = (patch: Partial<AppPreferences>) =>
     void perform('保存通用设置', () => call(window.mylike.invoke('appPreferences', { preferences: patch })))
@@ -162,7 +164,7 @@ export function SettingsPanel({
                 恢复默认
               </button>
             </div>
-            <Row label="外观主题" description="外观偏好独立于抖音账号">
+            <Row label="外观主题" description={t('外观偏好独立于抖音账号')}>
               <Select
                 label="外观主题"
                 value={snapshot?.theme ?? 'dark'}

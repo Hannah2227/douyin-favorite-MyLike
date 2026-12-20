@@ -1,4 +1,6 @@
-const questions = [
+import { useBrand } from './brand'
+
+const questions: [string, string][] = [
   [
     '第一次使用，怎么开始？',
     '点击侧栏“抖音账号”旁的加号添加账号，到“任务”打开抖音窗口并登录。登录通过后，在“喜欢”或“收藏”点击“向下采集”。'
@@ -37,6 +39,7 @@ const questions = [
   ]
 ]
 export function HelpPage() {
+  const { t } = useBrand()
   return (
     <div className="panel-scroll help-page">
       <section className="panel">
@@ -44,8 +47,8 @@ export function HelpPage() {
         <div className="help-questions">
           {questions.map(([title, text]) => (
             <details key={title}>
-              <summary>{title}</summary>
-              <p>{text}</p>
+              <summary>{t(title)}</summary>
+              <p>{t(text)}</p>
             </details>
           ))}
         </div>

@@ -23,6 +23,7 @@ import { Select } from './Select'
 import { useDragSelection } from './useDragSelection'
 import { CoverArtwork } from './CoverArtwork'
 import { WorkTypeBadge } from './WorkTypeBadge'
+import { useBrand } from './brand'
 
 type Props = {
   header: ReactNode
@@ -76,6 +77,7 @@ export function LibraryView({
   continuePlayback,
   dismissPlayback
 }: Props) {
+  const { t } = useBrand()
   const {
     search,
     type,
@@ -257,7 +259,7 @@ export function LibraryView({
                     disabled={!selection.ids.size || mutationBusy}
                     onClick={unlike}
                   >
-                    {readOnly ? '取消抖音收藏' : '取消抖音点赞'}
+                    {readOnly ? t('取消抖音收藏') : t('取消抖音点赞')}
                   </button>
                 )}
               </div>
@@ -277,7 +279,7 @@ export function LibraryView({
             <div className="library-load-error" role="status">
               <span>有 {page.unrankedLikes} 条作品的点赞顺序待补齐，暂列在最后。</span>
               <button
-                title="从头读取抖音喜欢列表，保留已有作品"
+                title={t('从头读取抖音喜欢列表，保留已有作品')}
                 onClick={rebuildLikedOrder}
                 disabled={!rebuildLikedOrder || rebuildBusy || selection.enabled}
               >
@@ -331,8 +333,8 @@ export function LibraryView({
                         ? '作品将陆续出现在这里，采集途中也可以观看已收录的视频。'
                         : connected
                           ? `${readOnly ? '点击“向下采集”，收录收藏作品和收藏夹。' : '点击上方“向下采集”，收录喜欢的作品。'}\n采集途中也可以观看已收录的视频。`
-                          : '登录抖音后开始采集。'
-                  : '添加抖音账号后开始采集。'}
+                          : t('登录抖音后开始采集。')
+                  : t('添加抖音账号后开始采集。')}
               </p>
               {(!local || !account || filtered) && (!collection.running || filtered) && (
                 <button
@@ -364,8 +366,8 @@ export function LibraryView({
                         ? '开始同步'
                         : '开始采集'
                       : account
-                        ? '打开抖音登录'
-                        : '添加抖音账号'}
+                        ? t('打开抖音登录')
+                        : t('添加抖音账号')}
                   <ArrowRight size={16} />
                 </button>
               )}

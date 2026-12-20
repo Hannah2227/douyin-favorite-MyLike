@@ -6,7 +6,13 @@
 
 **把喜欢，再喜欢一遍。**
 
-一个回看抖音喜欢与收藏的 Windows 桌面应用。
+一个回看抖音与快手喜欢、收藏的 Windows 桌面应用。
+
+> 本仓库在 MyLike 的基础上整合了快手平台：同一个 Electron 应用、同一个窗口，侧边栏顶部的
+> **抖音 / 快手** 切换器即可换平台，两套账号与数据各自独立存储
+> （抖音在 `%APPDATA%\MyLikeElectron`，快手在 `%APPDATA%\KuaishouFav`）。
+> 快手模式支持采集喜欢 / 收藏、按年月与作者筛选、随机播放、取消点赞、健康检查等核心能力；
+> 实现说明、接口口径与限制见 [`apps/desktop/docs/kuaishou.md`](apps/desktop/docs/kuaishou.md)。
 
 [![Release](https://img.shields.io/github/v/release/Hannah2227/douyin-favorite-MyLike?style=flat-square&color=ff5c8a)](https://github.com/Hannah2227/douyin-favorite-MyLike/releases/latest)
 [![Windows x64](https://img.shields.io/badge/Windows-x64-5865f2?style=flat-square)](https://github.com/Hannah2227/douyin-favorite-MyLike/releases/latest)
@@ -69,11 +75,11 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-`pnpm test` 运行单元测试，`pnpm test:e2e` 运行桌面集成测试，`pnpm package:win` 生成 Windows 发行包。旧版源码、测试和构建流程统一保存在 [`legacy/`](legacy/)。
+`pnpm test` 运行单元测试（含 `tests/kuaishou` 下的快手数据面自测），`pnpm test:e2e` 运行桌面集成测试，`pnpm package:win` 生成 Windows 发行包。旧版源码、测试和构建流程统一保存在 [`legacy/`](legacy/)。
 
 ## 免责声明
 
-- 本项目用于个人学习与账号内容整理，与抖音 / 字节跳动无关联，未经其授权或背书。
+- 本项目用于个人学习与账号内容整理，与抖音 / 字节跳动、快手 / 快手科技均无关联，未经其授权或背书。
 - 请仅访问和整理本人账号或已获授权的数据，遵守适用法律法规、平台服务条款及内容权利人的合法权益。请勿用于未经授权的采集、侵权传播或其他滥用行为。
 - 视频、图片、音乐等内容的权利归原权利人所有；本地收录不代表获得转载、传播或其他使用授权。
 - 平台接口、访问限制或内容状态变化可能导致功能不可用、采集不完整。请自行备份重要数据，并在批量取消点赞等操作前确认账号和范围。
