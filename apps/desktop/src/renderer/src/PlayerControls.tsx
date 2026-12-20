@@ -1,8 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
-import { douyinWorkLink } from '../../shared/work-link'
+import { douyinWorkLink, kuaishouWorkLink } from '../../shared/work-link'
 import { call } from './api'
+import { useBrand } from './brand'
 
 export function WorkLinkDialog({ workId, close }: { workId: string; close: () => void }) {
+  const { t, platform } = useBrand()
+  const link = platform === 'kuaishou' ? kuaishouWorkLink(workId) : douyinWorkLink(workId)
   const dialog = useRef<HTMLDialogElement>(null)
   const heading = useId()
   const [status, setStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle')
@@ -23,10 +26,10 @@ export function WorkLinkDialog({ workId, close }: { workId: string; close: () =>
 
   return (
     <dialog ref={dialog} className="modal confirm-dialog" aria-labelledby={heading} onClose={close}>
-      <h2 id={heading}>抖音作品链接</h2>
+      <h2 id={heading}>{t('抖音作品链接')}</h2>
       <input
-        aria-label="抖音链接"
-        value={douyinWorkLink(workId)}
+        aria-label={t('抖音链接')}
+        value={link}
         readOnly
         autoFocus
         onFocus={(event) => event.currentTarget.select()}

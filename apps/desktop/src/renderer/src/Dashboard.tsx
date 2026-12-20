@@ -19,6 +19,7 @@ import { CoverArtwork } from './CoverArtwork'
 import { WorkTypeBadge } from './WorkTypeBadge'
 import { formatBytes } from './format'
 import type { DashboardFilter } from './useLibrary'
+import { useBrand } from './brand'
 
 type Props = {
   account: Account | undefined
@@ -192,6 +193,7 @@ function Anniversary({
 }
 
 export function Dashboard({ account, overview, add, openLikes }: Props) {
+  const { t } = useBrand()
   const data = overview.data
   if (!account)
     return (
@@ -201,7 +203,7 @@ export function Dashboard({ account, overview, add, openLikes }: Props) {
             <Heart size={30} fill="currentColor" />
           </div>
           <h2>开始整理你的喜欢</h2>
-          <p>连接抖音账号，收录后随时回看。</p>
+          <p>{t('连接抖音账号，收录后随时回看。')}</p>
           <button className="primary" onClick={add}>
             <Plus size={16} />
             添加账号

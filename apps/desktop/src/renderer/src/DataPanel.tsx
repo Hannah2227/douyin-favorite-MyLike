@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import type { DataInfo } from '../../shared/contracts'
 import { call, type Perform } from './api'
 import { formatBytes as size } from './format'
+import { useBrand } from './brand'
 
 export function DataPanel({ accountId, perform }: { accountId: string | null; perform: Perform }) {
+  const { isKuaishou } = useBrand()
   const [info, setInfo] = useState<DataInfo | null>(null),
     [error, setError] = useState('')
   const sequence = useRef(0)
@@ -47,14 +49,16 @@ export function DataPanel({ accountId, perform }: { accountId: string | null; pe
           {error}
         </p>
       )}
-      <div className="panel-actions">
-        <button
-          disabled={!info}
-          onClick={() => void perform('更改目录', () => call(window.mylike.invoke('moveDataFolder', {})))}
-        >
-          更改目录
-        </button>
-      </div>
+      {!isKuaishou && (
+        <div className="panel-actions">
+          <button
+            disabled={!info}
+            onClick={() => void perform('更改目录', () => call(window.mylike.invoke('moveDataFolder', {})))}
+          >
+            更改目录
+          </button>
+        </div>
+      )}
     </section>
   )
 }

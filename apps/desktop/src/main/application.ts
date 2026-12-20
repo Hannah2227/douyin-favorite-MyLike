@@ -185,6 +185,7 @@ export class Application {
       ? await this.database.call('favoritesTask', { accountId: activeAccountId, mode: 'update' })
       : null
     return {
+      platform: 'douyin',
       accounts,
       activeAccountId,
       theme: storedTheme.parse(theme),

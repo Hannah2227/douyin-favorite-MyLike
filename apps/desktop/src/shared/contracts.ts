@@ -1,4 +1,5 @@
 import type { HealthSnapshot } from './health'
+import type { PlatformId } from './platform'
 import { z } from 'zod'
 import type { RuntimeEvent } from './runtime-events'
 import type { RecoveryState } from './recovery-state'
@@ -64,6 +65,8 @@ const publicationMonthSchema = z
 const queueScopeSchema = z.object({ accountId: idSchema, source: queueSourceSchema })
 
 export const commands = {
+  /** 切换当前平台：抖音 / 快手（由统一主进程分发，不属于任何单一平台的数据面） */
+  platformSwitch: z.object({ platform: z.enum(['douyin', 'kuaishou']) }),
   snapshot: z.object({}),
   exportMobileLibrary: z.object({ accountId: idSchema, source: z.enum(['likes', 'favorites']).optional() }),
   checkHealth: z.object({ accountId: idSchema }),
@@ -348,6 +351,8 @@ export interface UnlikeItem {
   errorCode: string | null
 }
 export interface Snapshot {
+  /** 当前激活的平台（由统一主进程在返回前补齐） */
+  platform: PlatformId
   health?: HealthSnapshot | null
   recovery?: RecoveryState[]
   accessChecks?: { accountId: string; operation: string; at: number }[]
@@ -450,6 +455,7 @@ export interface FavoritesTask {
   updatedAt: number
 }
 export interface Outputs {
+  platformSwitch: { platform: PlatformId }
   exportMobileLibrary: { count: number; filePath: string } | null
   appPreferences: AppPreferences
   checkDatabase: { ok: boolean; checkedAt: number; issues: number }

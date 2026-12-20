@@ -4,6 +4,7 @@ import type { Snapshot } from '../../shared/contracts'
 import { healthLabels, healthStatus } from '../../shared/health'
 import { taskRecovery } from '../../shared/task-recovery'
 import { accountLabel } from '../../shared/account-label'
+import { useBrand } from './brand'
 export function HealthPanel({
   snapshot,
   accountId,
@@ -15,6 +16,7 @@ export function HealthPanel({
   login: () => void
   probe: () => void
 }) {
+  const { t } = useBrand()
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30000)
@@ -50,7 +52,7 @@ export function HealthPanel({
   }
   const attention = snapshot?.authentication
   const reasons = attention
-    ? [attention.kind === 'verification' ? '请在抖音窗口完成验证。' : '请在抖音窗口完成登录。']
+    ? [t(attention.kind === 'verification' ? '请在抖音窗口完成验证。' : '请在抖音窗口完成登录。')]
     : bad.length
       ? [...new Set(bad.map((e) => checkpointReason(e) ?? '暂时无法完成核验，请稍后再试。'))].slice(0, 3)
       : [status === 'normal' ? '本次核验通过，可继续采集。' : '尚未取得完整结果，请点击核验状态。']
@@ -98,7 +100,7 @@ export function HealthPanel({
       <div className="connection-actions">
         <button disabled={!accountId || health?.checking} onClick={login}>
           <LogIn size={15} />
-          打开抖音窗口
+          {t('打开抖音窗口')}
         </button>
         <button className="primary verify-login" disabled={!accountId || health?.checking} onClick={probe}>
           <ShieldCheck size={15} />

@@ -16,12 +16,14 @@ import {
   Trash2
 } from 'lucide-react'
 import type { Account, Snapshot } from '../../shared/contracts'
+import { platformIds, platformMeta, type PlatformId } from '../../shared/platform'
 import { call, type Tab, type Perform } from './api'
 import { Select } from './Select'
 import { accountLabel } from '../../shared/account-label'
 import { AccountManagementDialog } from './AccountManagementDialog'
 import { BrandMark, GitHubMark } from './BrandMark'
 import { themeOptions } from '../../shared/preferences'
+import { useBrand } from './brand'
 
 const themeIcons = { light: Sun, classic: Palette, dark: Moon }
 
@@ -34,9 +36,23 @@ type Props = {
   account: Account | undefined
   setAdding: Dispatch<SetStateAction<boolean>>
   perform: Perform
+  switching: boolean
+  onSwitchPlatform: (platform: PlatformId) => void
 }
-export function Sidebar({ snapshot, tab, setTab, back, busy, account, setAdding, perform }: Props) {
+export function Sidebar({
+  snapshot,
+  tab,
+  setTab,
+  back,
+  busy,
+  account,
+  setAdding,
+  perform,
+  switching,
+  onSwitchPlatform
+}: Props) {
   const [manage, setManage] = useState<'rename' | 'remove' | null>(null)
+  const { meta, t, isKuaishou, platform } = useBrand()
   const themeIndex = themeOptions.findIndex(({ value }) => value === snapshot?.theme)
   const nextTheme = themeOptions[(themeIndex + 1) % themeOptions.length]!
   const ThemeIcon = themeIcons[nextTheme.value]
@@ -50,7 +66,25 @@ export function Sidebar({ snapshot, tab, setTab, back, busy, account, setAdding,
     <aside className="sidebar">
       <div className="brand">
         <BrandMark />
-        <span>MyLike</span>
+        <span className={isKuaishou ? 'brand-name-long' : undefined}>{meta.appName}</span>
+      </div>
+      <div className="platform-switch" role="group" aria-label="切换平台">
+        {platformIds.map((id) => (
+          <button
+            key={id}
+            type="button"
+            className={platform === id ? 'active' : ''}
+            aria-pressed={platform === id}
+            disabled={switching}
+            title={`切换到${platformMeta[id].collectionName}`}
+            onClick={() => {
+              if (platform !== id) onSwitchPlatform(id)
+            }}
+          >
+            <span className={`platform-dot ${id}`} aria-hidden="true" />
+            {platformMeta[id].name}
+          </button>
+        ))}
       </div>
       <nav>
         {(
@@ -62,22 +96,24 @@ export function Sidebar({ snapshot, tab, setTab, back, busy, account, setAdding,
             { id: 'tasks', icon: Activity, text: '任务' },
             { id: 'settings', icon: Settings2, text: '设置' }
           ] as const
-        ).map((item) => (
-          <button
-            key={item.id}
-            className={tab === item.id ? 'nav-item active' : 'nav-item'}
-            aria-current={tab === item.id ? 'page' : undefined}
-            onClick={() => {
-              void back().then(() => setTab(item.id))
-            }}
-          >
-            <item.icon size={18} />
-            {item.text}
-            {item.id === 'tasks' && taskRunning && (
-              <span className="activity-dot" title="任务进行中" aria-hidden="true" />
-            )}
-          </button>
-        ))}
+        )
+          .filter((item) => !(isKuaishou && item.id === 'local'))
+          .map((item) => (
+            <button
+              key={item.id}
+              className={tab === item.id ? 'nav-item active' : 'nav-item'}
+              aria-current={tab === item.id ? 'page' : undefined}
+              onClick={() => {
+                void back().then(() => setTab(item.id))
+              }}
+            >
+              <item.icon size={18} />
+              {item.text}
+              {item.id === 'tasks' && taskRunning && (
+                <span className="activity-dot" title="任务进行中" aria-hidden="true" />
+              )}
+            </button>
+          ))}
       </nav>
       <div className="sidebar-account-area">
         <button
@@ -107,7 +143,7 @@ export function Sidebar({ snapshot, tab, setTab, back, busy, account, setAdding,
         </button>
         <div className="account-section">
           <div className="section-label">
-            抖音账号
+            {t('抖音账号')}
             <span className="account-actions">
               {account && (
                 <>
