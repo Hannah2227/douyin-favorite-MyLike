@@ -1,3 +1,5 @@
+import { ExternalLink } from 'lucide-react'
+import { ActionLabel } from './ActionLabel'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { douyinWorkLink } from '../../shared/work-link'
 import { call } from './api'
@@ -11,6 +13,16 @@ export function WorkLinkDialog({ workId, close }: { workId: string; close: () =>
     dialog.current?.showModal()
   }, [])
 
+  const [browser, setBrowser] = useState<'idle' | 'opening' | 'failed'>('idle')
+  const open = async () => {
+    setBrowser('opening')
+    try {
+      await call(window.mylike.invoke('openWorkLink', { workId }))
+      setBrowser('idle')
+    } catch {
+      setBrowser('failed')
+    }
+  }
   const copy = async () => {
     setStatus('copying')
     try {
@@ -22,7 +34,12 @@ export function WorkLinkDialog({ workId, close }: { workId: string; close: () =>
   }
 
   return (
-    <dialog ref={dialog} className="modal confirm-dialog" aria-labelledby={heading} onClose={close}>
+    <dialog
+      ref={dialog}
+      className="modal confirm-dialog work-link-dialog"
+      aria-labelledby={heading}
+      onClose={close}
+    >
       <h2 id={heading}>抖音作品链接</h2>
       <input
         aria-label="抖音链接"
@@ -32,12 +49,17 @@ export function WorkLinkDialog({ workId, close }: { workId: string; close: () =>
         onFocus={(event) => event.currentTarget.select()}
       />
       {status === 'error' && <p role="alert">复制失败，可以选中链接手动复制。</p>}
+      {browser === 'failed' && <p role="alert">无法打开默认浏览器，请复制链接后手动打开。</p>}
       <div className="panel-actions">
         <button type="button" onClick={() => dialog.current?.close()}>
           关闭
         </button>
+        <button type="button" onClick={() => void open()} disabled={browser === 'opening'}>
+          <ExternalLink size={15} />
+          浏览器打开
+        </button>
         <button type="button" className="primary" onClick={() => void copy()} disabled={status === 'copying'}>
-          {status === 'copied' ? '已复制' : '复制链接'}
+          <ActionLabel>{status === 'copied' ? '已复制' : '复制链接'}</ActionLabel>
         </button>
       </div>
     </dialog>

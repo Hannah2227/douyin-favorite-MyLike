@@ -134,6 +134,23 @@ describe('platform responses', () => {
     expect(() => parseResponse('{broken', 200)).toThrow(/JSON/)
     expect(() => parseResponse('{}', 429)).toThrow(/限流/)
   })
+  it('requires explicit success, more pages and a usable cursor for null likes', () => {
+    const data = { status_code: 0, aweme_list: null, has_more: 1, max_cursor: '42' }
+    const read = (patch: Record<string, unknown>) =>
+      parseLikedPage({ ...data, ...patch }, { allowEmpty: true })
+    expect(read({})).toEqual({ items: [], hasMore: true, cursor: '42' })
+    expect(() => parseLikedPage(data)).toThrow()
+    for (const patch of [
+      { status_code: undefined },
+      { status_code: 9 },
+      { has_more: 0 },
+      { aweme_list: undefined },
+      { aweme_list: {} },
+      { max_cursor: '0' },
+      { max_cursor: 'bad' }
+    ])
+      expect(() => read(patch)).toThrow()
+  })
   it('permits empty liked-page traversal only when explicitly requested, keeping favorites and single reads strict', () => {
     const empty = { aweme_list: [], has_more: 1, max_cursor: '9007199254740993988' }
     expect(parseLikedPage(empty, { allowEmpty: true })).toEqual({
@@ -159,6 +176,24 @@ describe('platform responses', () => {
       'https://user:pass@v.douyinvod.com/a'
     ])
       expect(safeMediaUrl(value)).toBeNull()
+  })
+  it('uses only the work playback address when a gallery lacks a usable soundtrack', () => {
+    const track = 'https://a.douyinvod.com/track'
+    const original = 'https://a.douyinvod.com/original'
+    const clip = 'https://a.douyinvod.com/live'
+    const gallery = {
+      aweme_id: '123',
+      images: [{ url_list: ['https://a.douyinpic.com/1'], video: { play_addr: { url_list: [clip] } } }],
+      video: { play_addr: { url_list: ['https://evil.test/url', clip, track] } }
+    }
+    const read = (fields: object) => parseMedia({ aweme_detail: { ...gallery, ...fields } }).music
+    expect(read({})).toBe(track)
+    expect(read({ music: { play_url: { url_list: [] } } })).toBe(track)
+    expect(read({ music: { matched_pgc_sound: { play_url: { url_list: [original] } } } })).toBe(original)
+    expect(read({ music: { is_muted: true } })).toBeNull()
+    expect(read({ images: [] })).toBeNull()
+    expect(read({ video: { play_addr: { url_list: [clip, 'https://evil.test/url'] } } })).toBeNull()
+    expect(read({ video: { play_addr_h264: { url_list: [track] } } })).toBeNull()
   })
   it('keeps static/live image positions aligned and prioritizes explicit H.264', () => {
     const media = parseMedia({

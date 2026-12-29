@@ -66,12 +66,20 @@ it('does not issue probes or close the window while a visible captcha remains', 
   const { auth, engine, probe } = fixture()
   engine.pageState.mockResolvedValue({ ready: true, captcha: true })
   await auth.open('a', 'verification', { operation: 'likes', parameters: { max_cursor: '123' } })
+  const resume = vi.fn()
+  const wrong = vi.fn()
+  auth.afterVerification('b', wrong)
+  auth.afterVerification('a', resume)
   await vi.advanceTimersByTimeAsync(7000)
+  expect(resume).not.toHaveBeenCalled()
   expect(probe).not.toHaveBeenCalled()
   expect(engine.hide).not.toHaveBeenCalled()
   engine.pageState.mockResolvedValue({ ready: true, captcha: false })
   await vi.advanceTimersByTimeAsync(500)
   expect(probe.mock.calls[0]?.[1]).toEqual({ operation: 'likes', parameters: { max_cursor: '123' } })
+  expect(resume).toHaveBeenCalledTimes(1)
+  expect(wrong).not.toHaveBeenCalled()
+  expect(auth.hasPendingCollection('a')).toBe(false)
   expect(engine.hide).toHaveBeenCalledTimes(1)
 })
 
@@ -288,3 +296,19 @@ it('keeps an unclassified failed verification neutral and requests login only on
   await vi.advanceTimersByTimeAsync(3000)
   expect(auth.snapshot()?.message).toBe('请在抖音窗口完成登录，完成后窗口会自动收起。')
 })
+
+it.each(['RATE_LIMITED', 'IDENTITY_MISMATCH'])(
+  'drops automatic collection recovery after %s',
+  async (code) => {
+    const { auth, probe } = fixture()
+    const resume = vi.fn()
+    probe.mockRejectedValueOnce(new AppError(code, 'blocked'))
+    await auth.open('a', 'verification', { operation: 'likes', parameters: {} })
+    auth.afterVerification('a', resume)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(auth.hasPendingCollection('a')).toBe(false)
+    await vi.advanceTimersByTimeAsync(31000)
+    expect(auth.snapshot()).toBeNull()
+    expect(resume).not.toHaveBeenCalled()
+  }
+)

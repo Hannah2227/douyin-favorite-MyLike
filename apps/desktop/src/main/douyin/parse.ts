@@ -1,3 +1,4 @@
+import { rateLimitMessage } from '../../shared/task-recovery'
 import JSONbigFactory from 'json-bigint'
 import type {
   Media,
@@ -88,7 +89,7 @@ export function parseResponse(body: string, status: number, context: ResponseCon
     throw new AppError('INVALID_RESPONSE', '接口响应过大，已停止处理。', 'body.oversized')
   if (status === 401 || status === 403)
     throw new AppError('AUTH_REQUIRED', '登录或验证状态需要处理，请打开抖音窗口。', 'http.auth')
-  if (status === 429) throw new AppError('RATE_LIMITED', '接口暂时限流，请稍后再试。', 'http.rate_limit')
+  if (status === 429) throw new AppError('RATE_LIMITED', rateLimitMessage, 'http.rate_limit')
   if (status < 200 || status >= 300)
     throw new AppError('NETWORK_ERROR', '平台请求未成功，请稍后重试。', 'http.error')
   if (/<(?:html|!doctype)/i.test(body.slice(0, 500)))
@@ -296,19 +297,24 @@ export function parseLikedPage(
   options: { allowEmpty?: boolean } = {}
 ): { items: Work[]; cursor: string; hasMore: boolean } {
   assertBusinessResponse(data, { operation: 'likes' })
-  if (!Array.isArray(data.aweme_list))
-    throw new AppError('INVALID_RESPONSE', '喜欢列表缺少必要字段，进度未推进。')
+
   if (![0, 1, false, true, '0', '1'].includes(data.has_more))
     throw new AppError('INVALID_RESPONSE', '接口未提供可信的分页结束标记。')
   const hasMore = data.has_more === 1 || data.has_more === true || data.has_more === '1'
-  if (!data.aweme_list.length && hasMore) {
+  // A successful null list may be traversed, but cannot establish the end of likes.
+  const list =
+    options.allowEmpty && hasMore && String(data.status_code) === '0' && data.aweme_list === null
+      ? []
+      : data.aweme_list
+  if (!Array.isArray(list)) throw new AppError('INVALID_RESPONSE', '喜欢列表缺少必要字段，进度未推进。')
+  if (!list.length && hasMore) {
     if (!options.allowEmpty)
       throw new AppError('EMPTY_PAGE', '平台返回空列表但仍标记更多，未确认末尾，已保留断点。')
     if (data.max_cursor == null || /^0+$/.test(String(data.max_cursor)))
       throw new AppError('EMPTY_PAGE', '空页没有提供可继续的游标。')
   }
   const cursor = pageCursor(data.max_cursor, hasMore)
-  return { items: data.aweme_list.map(parseWork), cursor, hasMore }
+  return { items: list.map(parseWork), cursor, hasMore }
 }
 export function parseIdentity(data: Obj): { remoteId: string; nickname: string; avatarUrl: string | null } {
   const user = object(data.user)
@@ -331,11 +337,11 @@ export interface CollectionPage {
   skipped: { position: number; workId?: string }[]
   received: number
 }
-type FavoritePageOptions = { allowEmpty?: boolean; allowNullPage?: boolean }
+type FavoritePageOptions = { allowEmpty?: boolean }
 
 export function parseFavoritesPage(data: Obj, options: FavoritePageOptions = {}): CollectionPage {
   assertBusinessResponse(data, { operation: 'favorites' })
-  const list = collectionList(data, 'aweme_list', '收藏作品', options.allowNullPage)
+  const list = collectionList(data, 'aweme_list', '收藏作品', options.allowEmpty)
   if (![0, 1, false, true, '0', '1'].includes(data.has_more))
     throw new AppError('UPSTREAM_CHANGED', '收藏接口缺少可信的分页结束标记。')
   const hasMore = [1, true, '1'].includes(data.has_more)
@@ -366,9 +372,9 @@ function collectionList(data: Obj, field: string, label: string, allowNullPage =
   if (data[field] == null && String(data.status_code) === '0' && [0, false, '0'].includes(data.has_more))
     return []
   if (data[field] == null && String(data.status_code) === '0' && [1, true, '1'].includes(data.has_more)) {
-    if (allowNullPage) return []
+    if (allowNullPage && data[field] === null) return []
     if (data[field] === null)
-      throw new AppError('FAVORITE_EMPTY_PAGE', '抖音暂未返回这一页内容，请点击核验状态。')
+      throw new AppError('FAVORITE_EMPTY_PAGE', '抖音暂未返回这一页内容，请稍后重试。')
   }
   throw new AppError('UPSTREAM_CHANGED', `${label}列表缺少有效的作品或收藏夹数组，进度未推进。`)
 }
@@ -383,7 +389,7 @@ export function parseFavoriteFolders(
   assertBusinessResponse(data, { operation: 'folders' })
   if (![0, 1, false, true, '0', '1'].includes(data.has_more))
     throw new AppError('UPSTREAM_CHANGED', '收藏夹接口缺少可信的列表或结束标记。')
-  const list = collectionList(data, 'collects_list', '收藏夹', options.allowNullPage)
+  const list = collectionList(data, 'collects_list', '收藏夹', options.allowEmpty)
   const hasMore = [1, true, '1'].includes(data.has_more)
   if (hasMore && !list.length && !options.allowEmpty)
     throw new AppError('EMPTY_PAGE', '收藏夹返回空列表但仍标记更多，断点未推进。')
@@ -414,7 +420,7 @@ export function parseMedia(data: Obj): Media {
       ...urls(video.play_addr?.url_list)
     ])
   ].slice(0, 12)
-  const images = (Array.isArray(value.images) ? value.images : []).map((image: Obj) => {
+  const images: Media['images'] = (Array.isArray(value.images) ? value.images : []).map((image: Obj) => {
     const url = first(image.url_list)
     if (!url) throw new AppError('INVALID_RESPONSE', '图集存在无法识别的图片地址，未打乱原图顺序。')
     return {
@@ -426,15 +432,22 @@ export function parseMedia(data: Obj): Media {
         first(image.urls?.[0]?.url_list)
     }
   })
+  const musicUrl =
+    first(music.play_url?.url_list) ??
+    first(music.url_list) ??
+    first(music.matched_pgc_sound?.play_url?.url_list)
+  // A gallery can carry its soundtrack on the work itself. Never replay a slide's live clip.
+  let soundtrack = musicUrl
+  if (!soundtrack && images.length && !music.is_muted) {
+    const liveClips = new Set(images.map((image) => image.liveUrl))
+    soundtrack = urls(video.play_addr?.url_list).find((url) => !liveClips.has(url)) ?? null
+  }
   return {
     work: parseWork(value),
     liked: viewerFlag(value.user_digged),
     collected: viewerFlag(value.collect_stat),
     videos,
     images,
-    music:
-      first(music.play_url?.url_list) ??
-      first(music.url_list) ??
-      first(music.matched_pgc_sound?.play_url?.url_list)
+    music: soundtrack
   }
 }

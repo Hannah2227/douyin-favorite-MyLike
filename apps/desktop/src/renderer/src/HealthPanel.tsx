@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { LogIn, ShieldCheck } from 'lucide-react'
+import { LogIn, ShieldCheck, RefreshCw } from 'lucide-react'
 import type { Snapshot } from '../../shared/contracts'
 import { healthLabels, healthStatus } from '../../shared/health'
-import { taskRecovery } from '../../shared/task-recovery'
+import { rateLimitMessage, taskRecovery } from '../../shared/task-recovery'
 import { accountLabel } from '../../shared/account-label'
 export function HealthPanel({
   snapshot,
@@ -36,29 +36,29 @@ export function HealthPanel({
         ? '不明确'
         : '正常'
   }
-  const checkpointReason = (entry: (typeof entries)[number]) => {
-    const recovery = taskRecovery(entry.code)
-    if (
-      !entry.favoriteCheckpoint ||
-      ['login', 'verify'].includes(recovery?.action ?? '') ||
-      entry.code === 'RATE_LIMITED' ||
-      entry.rule === 'envelope.risk_code'
-    )
-      return recovery?.message
-    if (entry.failures >= 5) return '多次核验未能继续收藏采集。已保留进度，建议明天再试。'
-    return '收藏采集已保留进度。请点击“核验状态”，恢复后将自动继续。'
-  }
   const attention = snapshot?.authentication
+  const limited =
+    bad.some((e) => e.code === 'RATE_LIMITED') ||
+    snapshot?.recovery?.some((r) => r.accountId === accountId && r.code === 'RATE_LIMITED' && r.retryAt > now)
   const reasons = attention
-    ? [attention.kind === 'verification' ? '请在抖音窗口完成验证。' : '请在抖音窗口完成登录。']
+    ? [
+        attention.code === 'RATE_LIMITED'
+          ? rateLimitMessage
+          : attention.kind === 'verification'
+            ? '请在抖音窗口完成验证。'
+            : '请在抖音窗口完成登录。'
+      ]
     : bad.length
-      ? [...new Set(bad.map((e) => checkpointReason(e) ?? '暂时无法完成核验，请稍后再试。'))].slice(0, 3)
-      : [status === 'normal' ? '本次核验通过，可继续采集。' : '尚未取得完整结果，请点击核验状态。']
+      ? [...new Set(bad.map((e) => taskRecovery(e.code)?.message ?? '暂时无法完成核验，请稍后再试。'))].slice(
+          0,
+          3
+        )
+      : [status === 'normal' ? '本次核验通过，采集进度未变。' : '尚未取得完整结果，请点击核验状态。']
   const remaining = Math.max(
     0,
     Math.ceil((Math.max(0, ...(snapshot?.recovery ?? []).map((r) => r.retryAt)) - now) / 1000)
   )
-  const uncertain = snapshot?.unlike?.unknown ?? 0
+  const uncertain = snapshot?.activeAccountId === accountId ? snapshot.unlikeUnknown : 0
   return (
     <section className="connection-strip" aria-label="账号状态">
       <span className={'connection-avatar health-' + status}>
@@ -74,10 +74,7 @@ export function HealthPanel({
         {account && (
           <p>
             {health?.checking
-              ? entries.some((entry) => entry.favoriteCheckpoint) ||
-                snapshot?.favoritesActivity === 'requesting'
-                ? '正在核验状态，请稍候…'
-                : '正在核验登录、喜欢与收藏，请稍候…'
+              ? '正在核验登录、喜欢与收藏，请稍候…'
               : '喜欢：' +
                 describe(['likes']) +
                 ' · 收藏：' +
@@ -87,23 +84,34 @@ export function HealthPanel({
         {(account ? reasons : ['在左侧添加账号后即可开始。']).map((reason, i) => (
           <p key={i}>{reason}</p>
         ))}
-        {!!remaining && <p>部分操作暂不可用，请约 {remaining} 秒后再核验。</p>}
+        {!!remaining && !limited && <p>部分操作暂不可用，请约 {remaining} 秒后再核验。</p>}
         {!!uncertain && (
           <p>
             有 {uncertain} 条取消操作结果待确认，请在下方任务记录中检查结果。核验正常不会重复发送取消操作。
           </p>
         )}
-        {health?.checkedAt && <p>最近核验：{new Date(health.checkedAt).toLocaleString('zh-CN')}</p>}
       </div>
-      <div className="connection-actions">
-        <button disabled={!accountId || health?.checking} onClick={login}>
-          <LogIn size={15} />
-          打开抖音窗口
-        </button>
-        <button className="primary verify-login" disabled={!accountId || health?.checking} onClick={probe}>
-          <ShieldCheck size={15} />
-          {health?.checking ? '核验中…' : '核验状态'}
-        </button>
+      <div className="connection-tools">
+        <div className="connection-actions">
+          {account &&
+            (attention ||
+              !account.lastVerifiedAt ||
+              bad.some((entry) => ['login', 'verify'].includes(taskRecovery(entry.code)?.action ?? ''))) && (
+              <button disabled={health?.checking} onClick={login}>
+                <LogIn size={15} />
+                {attention?.kind === 'verification' ? '去验证' : '去登录'}
+              </button>
+            )}
+          <button
+            className="primary"
+            disabled={!accountId || health?.checking || attention?.kind === 'verification'}
+            onClick={probe}
+          >
+            <RefreshCw size={15} />
+            {health?.checking ? '核验中…' : '核验状态'}
+          </button>
+        </div>
+        {health?.checkedAt && <small>最近核验：{new Date(health.checkedAt).toLocaleString('zh-CN')}</small>}
       </div>
     </section>
   )

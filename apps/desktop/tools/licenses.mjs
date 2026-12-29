@@ -52,6 +52,7 @@ const notices = [...packages.values()]
     ({ pkg, texts }) =>
       `${pkg.name}@${pkg.version}\nLicense: ${pkg.license ?? 'See below'}\n\n${texts.join('\n\n')}`
   )
+notices.push(readFileSync(join(root, 'assets/Uiverse-LICENSE.txt'), 'utf8'))
 const output = join(root, 'out/legal')
 mkdirSync(output, { recursive: true })
 copyFileSync(resolve(root, '../../LICENSE'), join(output, 'MyLike-LICENSE.txt'))

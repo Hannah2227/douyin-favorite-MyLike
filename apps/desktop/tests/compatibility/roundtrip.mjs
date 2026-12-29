@@ -230,7 +230,14 @@ try {
     errorCode: 'TIMEOUT'
   })
   await client.call('unlikeUpdate', { accountId: 'a', taskId: write.id, status: 'paused', reason: 'Fixture' })
-  await client.call('backup', { reason: 'manual' })
+  {
+    const db = new DatabaseSync(file)
+    try {
+      db.prepare('VACUUM INTO ?').run(join(dirname(file), 'backups', 'fixture-2.sqlite'))
+    } finally {
+      db.close()
+    }
+  }
   await client.close()
   checks.push('v2.0.2 → new: committed folder cursor and members preserved')
 
@@ -280,7 +287,14 @@ try {
   )
   assert.equal(task.status, 'partial')
   await confirm(client, '6')
-  await client.call('backup', { reason: 'manual' })
+  {
+    const db = new DatabaseSync(file)
+    try {
+      db.prepare('VACUUM INTO ?').run(join(dirname(file), 'backups', 'fixture-4.sqlite'))
+    } finally {
+      db.close()
+    }
+  }
   await client.close()
   client = new Client(file, legacyWorker)
   task = await client.call('favoritesTask', { accountId: 'a' })

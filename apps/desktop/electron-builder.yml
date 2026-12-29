@@ -1,11 +1,14 @@
 appId: io.mylike.desktop
 productName: MyLike
 electronDist: node_modules/electron/dist
+electronLanguages: [zh-CN, zh-TW, en-US]
 directories:
   output: dist
 files:
   - out/**
   - '!out/legal/**'
+  # All application dependencies are bundled by electron-vite.
+  - '!node_modules/**'
   - assets/icon.png
 extraResources:
   - from: out/legal

@@ -2,45 +2,55 @@
   container-type: inline-size;
 }
 .task-content {
-  max-width: 1040px;
+  display: grid;
+  gap: var(--section-gap);
+  grid-template-columns: minmax(0, 1fr);
   margin: 0 auto;
 }
 .connection-strip {
   display: flex;
   align-items: center;
-  gap: 13px;
-  padding: 17px 0 24px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 22px;
+  gap: 16px;
+  padding: var(--section-gap) var(--card-pad);
+  border: 1px solid var(--line);
 }
 .connection-avatar {
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
+  width: 46px;
+  height: 46px;
   border-radius: 12px;
   color: var(--muted);
   background: var(--surface2);
   flex-shrink: 0;
 }
-.connection-avatar.ready {
-  color: #5daf98;
-  background: #5daf9814;
+.connection-tools {
+  display: grid;
+  justify-items: end;
+  gap: 9px;
+}
+.connection-tools small {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+.connection-actions {
+  justify-content: flex-end;
 }
 .connection-copy {
   flex: 1;
   min-width: 0;
 }
 .connection-copy strong {
-  font-size: 13px;
+  font-size: 17px;
   display: block;
   overflow-wrap: anywhere;
 }
 .connection-copy p {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.7;
-  margin: 6px 0 0;
+  margin: 3px 0 0;
 }
 .connection-actions,
 .simple-task-actions,
@@ -58,16 +68,15 @@
   padding: 8px 11px;
   background: transparent;
 }
-.connection-actions .verify-login,
-.verify-login {
-  min-height: 44px;
-  min-width: 144px;
-  padding: 0 18px;
-  font-size: 14px;
-  font-weight: 600;
-  background: var(--accent);
-  color: #fff;
-  border-color: transparent;
+
+.task-content .connection-actions button {
+  border-radius: 22px;
+  min-height: 38px;
+  font-size: 13px;
+  padding: 0 17px;
+}
+.task-content .connection-actions button.primary {
+  border: 0;
 }
 .runtime-filters {
   margin-top: 18px;
@@ -102,14 +111,15 @@
 }
 .collection-tasks {
   display: grid;
-  gap: 12px;
-  margin-bottom: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+
+  gap: var(--section-gap);
 }
 .simple-task {
   position: relative;
   border: 1px solid var(--line);
   border-radius: 12px;
-  padding: 19px 20px;
+  padding: var(--section-gap) var(--card-pad);
   background: var(--surface);
   overflow: hidden;
 }
@@ -119,24 +129,78 @@
   gap: 10px;
   min-width: 0;
 }
+.collection-tasks .simple-task {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.collection-tasks .simple-task-body {
+  flex-direction: column;
+  align-items: stretch;
+  flex: 1;
+  margin-top: 0;
+  gap: 16px;
+}
+.collection-tasks .simple-task-copy {
+  flex: 0 0 auto;
+  min-height: 36px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+.collection-tasks .simple-task-copy strong {
+  color: var(--text);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.collection-tasks time {
+  font-size: 11px;
+  color: var(--muted);
+}
+.collection-tasks .collection-controls {
+  justify-content: flex-start;
+  gap: 8px;
+}
+.collection-tasks .collection-controls button:not(.stop-job) {
+  flex: 1 1 auto;
+  box-shadow: none;
+  border: 1px solid var(--line);
+  background: var(--surface2);
+  height: 38px;
+  padding-inline: 12px;
+}
+.collection-tasks .collection-controls button.stop-job {
+  height: 38px;
+  flex: auto;
+}
+.collection-tasks .collection-blocked {
+  max-width: none;
+}
 .simple-task-icon {
+  width: 34px;
+  height: 34px;
+  background: var(--soft);
+  border-radius: 11px;
+
   display: grid;
   place-items: center;
   color: var(--accent);
   flex-shrink: 0;
 }
 .simple-task-heading h2 {
-  font-size: 14px;
-  font-weight: 550;
+  font-size: 16px;
+  font-weight: 600;
   margin: 0;
 }
 .task-badge {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
   margin-left: auto;
   white-space: nowrap;
-  padding: 3px 7px;
-  border-radius: 5px;
+  padding: 4px 10px;
+  border-radius: 20px;
   background: var(--surface2);
 }
 .task-badge.running {
@@ -159,8 +223,8 @@
 .simple-task-body {
   display: flex;
   align-items: center;
-  gap: 18px;
-  margin-top: 13px;
+  gap: var(--section-gap);
+  margin-top: 12px;
 }
 .simple-task-copy {
   flex: 1;
@@ -218,9 +282,7 @@
   background: linear-gradient(90deg, transparent, var(--accent), transparent);
   animation: task-breathe 2.4s ease-in-out infinite;
 }
-.unlike-task {
-  margin-bottom: 22px;
-}
+
 .unlike-records {
   margin-top: 16px;
   border-top: 1px solid var(--line);
@@ -314,9 +376,15 @@
   margin: 0 0 8px;
 }
 .task-tools {
-  border-top: 1px solid var(--line);
-  padding-top: 17px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 16px var(--card-pad);
   margin-bottom: 10px;
+}
+.task-tools > summary {
+  font-size: 13px;
+  color: var(--text);
 }
 .task-tools-content {
   padding-top: 13px;
@@ -329,11 +397,8 @@
 }
 @container (max-width: 700px) {
   .connection-strip {
-    flex-wrap: wrap;
-  }
-  .connection-actions {
-    flex-basis: 100%;
-    padding-left: 51px;
+    padding: 16px;
+    gap: 10px;
   }
   .simple-task {
     padding: 17px;
@@ -342,7 +407,7 @@
     flex-wrap: wrap;
     gap: 12px;
   }
-  .simple-task-copy {
+  .unlike-task .simple-task-copy {
     flex-basis: 100%;
   }
   .simple-task-actions {
@@ -358,6 +423,24 @@
   }
 }
 
+@container (max-width: 540px) {
+  .connection-strip {
+    flex-wrap: wrap;
+  }
+  .connection-tools {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap-reverse;
+  }
+  .connection-tools small {
+    order: -1;
+  }
+  .connection-actions {
+    margin-left: auto;
+  }
+}
 .connection-avatar.health-normal {
   color: #56b894;
   background: #56b89418;
@@ -371,8 +454,12 @@
   background: #d6af5e18;
 }
 .health-label {
+  display: inline-block;
   font-size: 12px;
-  margin-left: 10px;
+  margin-left: 5px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  padding: 2px 8px;
+  border-radius: 12px;
 }
 .health-label.health-normal {
   color: #56b894;
@@ -391,35 +478,4 @@
 }
 :root[data-theme='light'] .health-uncertain {
   color: #946d10;
-}
-.collection-control-group {
-  max-width: 100%;
-  min-width: 0;
-}
-.collection-controls {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.collection-controls button {
-  min-height: 34px;
-  padding: 8px 11px;
-  font-size: 12px;
-  background: transparent;
-  white-space: nowrap;
-}
-.collection-blocked {
-  display: block;
-  max-width: 360px;
-  margin-top: 8px;
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.6;
-}
-@container (max-width:700px) {
-  .collection-controls {
-    justify-content: flex-start;
-  }
 }

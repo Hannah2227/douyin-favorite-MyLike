@@ -1,4 +1,5 @@
 import type {
+  BatchSelection,
   FavoritesTask,
   FavoriteFolder,
   Account,
@@ -29,11 +30,11 @@ export interface Inputs {
   runtimeEvents: { accountId: string }
   appendRuntimeEvent: { accountId: string; event: RuntimeEventInput }
   appPreferences: { preferences?: Partial<AppPreferences> }
-  windowState: { state?: WindowState }
-  checkDatabase: Record<string, never>
+  windowState: { state?: WindowState; small?: boolean }
   favoritesTask: { accountId: string; mode?: 'sync' | 'update' }
   favoritesStart: { accountId: string; id: string; mode?: 'sync' | 'update' }
   favoritesDefer: {
+    mode?: 'sync' | 'update'
     accountId: string
     taskId: string
     folderId: string
@@ -56,14 +57,20 @@ export interface Inputs {
   likeWriteGuard: { accountId: string; workId: string }
   favoriteRememberFolder: { accountId: string; remoteId: string; folder: FavoriteFolder }
   favoriteConfirm: { accountId: string; remoteId: string; work: Work; folder?: FavoriteFolder }
+  activeAccount: undefined
+  appSnapshot: undefined
   accounts: undefined
   createAccount: { id: string; name: string }
-  bindAccount: { accountId: string; remoteId: string; nickname: string; avatarUrl: string | null }
+  bindAccount: {
+    accountId: string
+    remoteId: string
+    nickname: string
+    avatarUrl: string | null
+  }
   renameAccount: { accountId: string; name: string }
   clearAccountAuth: { accountId: string }
   removeAccount: { accountId: string }
-  backup: { reason: 'manual' | 'before-account-remove' }
-  setting: { key: 'activeAccount' | 'theme'; value?: string }
+  setting: { key: 'activeAccount' | 'theme' | 'excludeWatched'; value?: string }
   checkpoint: { accountId: string }
   collection: { accountId: string }
   startCollection: { accountId: string; id: string; mode: CollectionTask['mode'] }
@@ -96,22 +103,31 @@ export interface Inputs {
   }
   query: Query
   workCover: { accountId: string; workId: string; coverUrl: string }
-  mobileLibraryExport: { accountId: string; source?: MobileLibrarySource }
+  mobileLibraryCount: { accountId: string; source?: MobileLibrarySource }
+  favoriteCount: { accountId: string }
   libraryOverview: { accountId: string }
-  matchingIds: Filter & { excludeIds?: string[]; selectedIds?: string[] }
+  selectionStart: Filter & { total: number }
+  selectionEnd: { accountId: string; token: string }
+  matchingIds: Filter & { selection?: BatchSelection; excludeIds?: string[]; selectedIds?: string[] }
   localFolders: { accountId: string; workId?: string }
   localStatus: { accountId: string; workId: string }
   localFolderChange: LocalFolderChange
   localAdd: {
     accountId: string
     workIds: string[]
+    selection?: BatchSelection
     folderIds: string[]
     newFolder?: string
     editFolders?: boolean
   }
   localTransfer: LocalTransfer
-  localRemove: { accountId: string; workIds: string[]; folderId?: string | null }
-  deleteLocal: { accountId: string; workIds: string[] }
+  localRemove: {
+    selection?: BatchSelection
+    accountId: string
+    workIds: string[]
+    folderId?: string | null
+    folderIds?: string[]
+  }
   unlikeTask: { accountId: string; taskId?: string }
   unlikeHistory: { accountId: string }
   unlikeItems: { accountId: string; taskId: string; offset: number; limit: number; issuesOnly?: boolean }
@@ -128,6 +144,7 @@ export interface Inputs {
     accountId: string
     taskId: string
     status: UnlikeTask['status']
+    unsentWorkId?: string
     reason: string | null
     errorCode?: string | null
   }
@@ -143,7 +160,8 @@ export interface Inputs {
   }
   unlikeResolve: { accountId: string; taskId: string; workId: string; liked: boolean }
   queueState: { accountId: string }
-  queueMonths: Pick<QueueCreate, 'accountId' | 'source'>
+  queueMonths: Pick<QueueCreate, 'accountId' | 'source' | 'excludeWatched'>
+  queueWatched: PlaybackScope & { workId: string }
   queueCreate: QueueCreate
   queueResume: { accountId: string; queueId: string }
   queueMove: { accountId: string; queueId: string; target: 'next' | 'previous' | number }
@@ -161,7 +179,6 @@ export interface Replies {
   appendRuntimeEvent: null
   appPreferences: AppPreferences
   windowState: WindowState | null
-  checkDatabase: { ok: boolean; checkedAt: number; issues: number }
   favoritesTask: FavoritesTask | null
   favoritesStart: FavoritesTask
   favoritesDefer: FavoritesTask
@@ -173,13 +190,32 @@ export interface Replies {
   likeWriteGuard: null
   favoriteRememberFolder: FavoriteFolder
   favoriteConfirm: null
+  activeAccount: Account | null
+  appSnapshot: Required<
+    Pick<
+      Outputs['snapshot'],
+      | 'accounts'
+      | 'activeAccountId'
+      | 'favorites'
+      | 'favoritesUpdate'
+      | 'collection'
+      | 'unlike'
+      | 'unlikeUnknown'
+      | 'playback'
+      | 'resumePoints'
+      | 'excludeWatched'
+      | 'watchedFolderId'
+      | 'watchedTitle'
+      | 'playbackPreferences'
+      | 'appPreferences'
+    >
+  > & { theme: string | null }
   accounts: Account[]
   createAccount: Account
   bindAccount: Account
   renameAccount: Account
   clearAccountAuth: null
   removeAccount: null
-  backup: { fileName: string }
   setting: string | null
   checkpoint: { cursor: string; hasMore: boolean } | null
   collection: CollectionTask | null
@@ -189,8 +225,11 @@ export interface Replies {
   savePage: PageResult & { previouslyCollected: number }
   query: LibraryPage
   workCover: { url: string | null; updated: boolean }
-  mobileLibraryExport: { text: string; count: number }
+  mobileLibraryCount: number
+  favoriteCount: number
   libraryOverview: Omit<LibraryOverview, 'metadataBytes'>
+  selectionStart: string
+  selectionEnd: null
   matchingIds: string[]
   localFolders: Outputs['localFolders']
   localStatus: Outputs['localStatus']
@@ -198,7 +237,6 @@ export interface Replies {
   localAdd: Outputs['localAdd']
   localTransfer: Outputs['localTransfer']
   localRemove: Outputs['localRemove']
-  deleteLocal: { removed: number }
   unlikeTask: UnlikeTask | null
   unlikeHistory: UnlikeTask[]
   unlikeItems: { items: UnlikeItem[]; total: number }
@@ -210,6 +248,7 @@ export interface Replies {
   unlikeFinish: UnlikeTask
   unlikeResolve: UnlikeTask
   queueState: QueueState | null
+  queueWatched: boolean
   queueMonths: Outputs['queueMonths']
   queueCreate: QueueState
   queueResume: QueueState

@@ -1,3 +1,5 @@
+import { AnimatedCheck } from './AnimatedCheck'
+import { ActionLabel } from './ActionLabel'
 import { useEffect, useRef, useState } from 'react'
 import { FolderHeart, LoaderCircle, LockKeyhole, PlusCircle, Star, X } from 'lucide-react'
 import type { FavoriteEditor, PlaybackScope } from '../../shared/contracts'
@@ -171,8 +173,7 @@ export function FavoriteDialog({
           />
           <div>
             <label>
-              <input
-                type="checkbox"
+              <AnimatedCheck
                 checked={secret}
                 disabled={busy || needsReload}
                 onChange={(event) => setSecret(event.target.checked)}
@@ -180,7 +181,7 @@ export function FavoriteDialog({
               设为私密
             </label>
             <button type="submit" disabled={busy || !name.trim() || needsReload}>
-              创建
+              <ActionLabel>创建</ActionLabel>
             </button>
           </div>
         </form>
@@ -200,7 +201,7 @@ export function FavoriteDialog({
               <span className="favorite-folder-name">
                 默认收藏列表 <small>{editor.localCount}</small>
               </span>
-              <input type="checkbox" aria-label="默认收藏列表" checked disabled />
+              <AnimatedCheck aria-label="默认收藏列表" checked disabled />
             </label>
             {editor.folders.map((folder) => (
               <label className="favorite-folder-row" key={folder.id}>
@@ -216,8 +217,7 @@ export function FavoriteDialog({
                   {folder.private && <LockKeyhole size={12} aria-label="私密收藏夹" />}
                   <small>{folder.remoteCount}</small>
                 </span>
-                <input
-                  type="checkbox"
+                <AnimatedCheck
                   aria-label={folder.title}
                   checked={selected.includes(folder.id)}
                   disabled={busy || needsReload}
@@ -258,7 +258,7 @@ export function FavoriteDialog({
             正在保存…
           </>
         ) : (
-          '保存'
+          <ActionLabel>保存</ActionLabel>
         )}
       </button>
     </dialog>

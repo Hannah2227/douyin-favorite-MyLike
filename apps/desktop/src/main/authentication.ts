@@ -1,3 +1,4 @@
+import { rateLimitMessage } from '../shared/task-recovery'
 import type { Snapshot } from '../shared/contracts'
 import type { AccessEvent, AccessTarget } from './douyin/page-state'
 import type { DouyinEngine } from './douyin/engine'
@@ -8,6 +9,7 @@ type Session = {
   accountId: string
   kind: 'login' | 'verification'
   target: AccessTarget | null
+  resume?: () => void
   revision: number
   expires: number
   retryAfter: number
@@ -32,6 +34,7 @@ function interactionMessage(code: string, kind: Session['kind']): string {
     case 'UPSTREAM_CHANGED':
       return '当前版本暂时无法读取这部分内容，请查看更新或反馈问题。'
     case 'RATE_LIMITED':
+      return rateLimitMessage
     case 'UPSTREAM_RISK_CONTROL':
     case 'API_REJECTED':
       return '抖音暂时无法完成检查，请稍后再试。已同步的内容会保留。'
@@ -79,6 +82,13 @@ export class Authentication {
     private readonly changed: () => void,
     private readonly report: (accountId: string, event: RuntimeEventInput) => void = () => {}
   ) {}
+  hasPendingCollection(accountId: string) {
+    return this.current?.accountId === accountId && !!this.current.resume
+  }
+  afterVerification(accountId: string, resume: () => void) {
+    const session = this.current
+    if (session?.accountId === accountId && session.kind === 'verification') session.resume ??= resume
+  }
   snapshot() {
     return this.state
   }
@@ -235,6 +245,7 @@ export class Authentication {
       return
     }
     if (Date.now() >= session.expires) {
+      session.resume = undefined
       this.update(session, 'failed', '暂时无法确认登录状态，请重新打开抖音窗口后再试一次。', 'TIMEOUT')
       this.report(session.accountId, {
         kind: 'auth',
@@ -281,10 +292,21 @@ export class Authentication {
           durationMs: Date.now() - session.started
         })
         this.stop()
+        session.resume?.()
       })
     } catch (error) {
       if (this.current !== session) return
       const detail = publicError(error)
+      if (
+        [
+          'RATE_LIMITED',
+          'UPSTREAM_RISK_CONTROL',
+          'AUTH_REQUIRED',
+          'IDENTITY_MISMATCH',
+          'DUPLICATE_ACCOUNT'
+        ].includes(detail.code)
+      )
+        session.resume = undefined
       if (['RATE_LIMITED', 'API_REJECTED', 'UPSTREAM_RISK_CONTROL'].includes(detail.code))
         session.retryAfter = Math.max(session.retryAfter, detail.retryAt ?? Date.now() + cadence.rejected)
       if (!['AUTH_REQUIRED', 'LOGIN_PENDING', 'CANCELLED'].includes(detail.code))

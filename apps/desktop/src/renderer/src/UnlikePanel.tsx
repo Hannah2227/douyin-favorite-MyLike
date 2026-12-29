@@ -18,6 +18,14 @@ type Result = {
   total: number
   issuesOnly: boolean
 }
+// A resolved old task can drop out of history. Choose the same replacement
+// for the heading, action buttons and item request.
+function historyTarget(history: UnlikeTask[], latest: UnlikeTask | null, selected: string) {
+  const choice = history.find((task) => task.id === selected)
+  if (choice) return choice
+  if (latest?.status === 'running' || (latest?.status === 'paused' && latest.pending)) return latest
+  return history.find((task) => task.unknown) ?? latest ?? history[0]
+}
 function itemMessage(item: UnlikeItem, label: string) {
   if (item.errorCode === 'ITEM_SKIPPED') return '该内容目前无法访问，已跳过。'
   if (item.status === 'unknown') return '需要检查这条操作的结果。'
@@ -64,7 +72,8 @@ export function UnlikePanel({
   const current = result?.accountId === accountId ? result : null,
     active = latest?.accountId === accountId ? latest : null
   const history = current?.history ?? []
-  const record = history.find((task) => task.id === selected) ?? active ?? history[0]
+  const record = historyTarget(history, active, selected)
+  const unknown = history.reduce((sum, task) => sum + task.unknown, 0)
   const task = active?.id === record?.id ? active : record
   const label = task?.source === 'favorites' ? '收藏' : '点赞'
   const filtering = issuesOnly && !!(task?.failed || task?.unknown)
@@ -127,9 +136,7 @@ export function UnlikePanel({
     void (async () => {
       try {
         const history = await call(window.mylike.invoke('unlikeHistory', { accountId }))
-        const target =
-          history.find((task) => task.id === (selected || active?.id)) ??
-          (selected ? history[0] : (active ?? history[0]))
+        const target = historyTarget(history, active, selected)
         const page = target
           ? await call(
               window.mylike.invoke('unlikeItems', {
@@ -166,8 +173,8 @@ export function UnlikePanel({
     }
   }, [accountId, selected, offset, JSON.stringify(active), reload, issuesOnly])
   useEffect(() => {
-    if (task?.unknown || task?.failed || task?.errorCode) setRecordsOpen(true)
-  }, [task?.id, task?.unknown, task?.failed, task?.errorCode])
+    if (unknown || task?.failed || task?.errorCode) setRecordsOpen(true)
+  }, [task?.id, unknown, task?.failed, task?.errorCode])
   useEffect(() => setOffset(0), [filtering, task?.id])
   const control = (mode: 'resume' | 'stop') =>
     task &&
@@ -353,7 +360,7 @@ export function UnlikePanel({
           open={recordsOpen}
           onToggle={(event) => setRecordsOpen(event.currentTarget.open)}
         >
-          <summary>查看记录{task?.unknown ? <span>{task.unknown} 条需要确认</span> : null}</summary>
+          <summary>查看记录{unknown ? <span>共 {unknown} 条待确认，相关任务已置顶</span> : null}</summary>
           <div className="unlike-records-content" aria-busy={loading}>
             {history.length > 1 && (
               <Select

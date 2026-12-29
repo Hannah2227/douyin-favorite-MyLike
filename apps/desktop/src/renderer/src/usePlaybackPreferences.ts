@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { playbackPreferencesSchema, type PlaybackPreferences } from '../../shared/contracts'
+import { playbackPreferencesSchema } from '../../shared/preferences'
+import type { PlaybackPreferences } from '../../shared/contracts'
 import { call } from './api'
 
 export function usePlaybackPreferences(

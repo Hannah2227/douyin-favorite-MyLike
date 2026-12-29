@@ -16,6 +16,9 @@ type View = {
   viewer?: Partial<Pick<Media, 'liked' | 'collected'>>
 }
 type Cache = { queueId: string; expires: number; media?: Media; promise?: Promise<Media> }
+const mediaCacheLimit = 10
+const mediaCacheLifetime = 120_000
+
 export function usePlayback(
   accountId: string | null,
   onError: (message: string) => void,
@@ -106,15 +109,23 @@ export function usePlayback(
     return clearWarmups
   }, [accountId])
   const getMedia = (queue: QueueState, workId: string): Promise<Media> => {
-    const cacheKey = `${queue.accountId}:${workId}`,
-      old = cache.current.get(cacheKey)
-    if (old?.queueId === queue.queueId && old.expires > Date.now()) {
+    const now = Date.now()
+    const entries = cache.current
+    for (const [id, entry] of entries) {
+      if (entry.queueId !== queue.queueId || entry.expires <= now) entries.delete(id)
+    }
+    const cacheKey = `${queue.accountId}:${workId}`
+    const old = entries.get(cacheKey)
+    if (old) {
+      // Promote hits (including an in-flight prefetch) without extending the URL lifetime.
+      entries.delete(cacheKey)
+      entries.set(cacheKey, old)
       if (old.media) return Promise.resolve(old.media)
       if (old.promise) return old.promise
     }
-    const entry: Cache = { queueId: queue.queueId, expires: Date.now() + 120000 }
-    cache.current.set(cacheKey, entry)
-    while (cache.current.size > 2) cache.current.delete(cache.current.keys().next().value!)
+    const entry: Cache = { queueId: queue.queueId, expires: now + mediaCacheLifetime }
+    entries.set(cacheKey, entry)
+    if (entries.size > mediaCacheLimit) entries.delete(entries.keys().next().value!)
     entry.promise = call(
       window.mylike.invoke('media', {
         accountId: queue.accountId,
@@ -123,11 +134,12 @@ export function usePlayback(
       })
     )
       .then((media) => {
+        entry.promise = undefined
         entry.media = media
         return media
       })
       .catch((error) => {
-        if (cache.current.get(cacheKey) === entry) cache.current.delete(cacheKey)
+        if (entries.get(cacheKey) === entry) entries.delete(cacheKey)
         throw error
       })
     return entry.promise
@@ -199,15 +211,16 @@ export function usePlayback(
   const start = async (
     source: QueueCreate['source'],
     mode: QueueCreate['mode'],
-    options?: Pick<QueueCreate, 'startWorkId' | 'monthRange'>
+    options?: Pick<QueueCreate, 'startWorkId' | 'startIndex' | 'monthRange' | 'excludeWatched' | 'replace'>
   ) => {
     if (!accountId) return
+    cache.current.clear()
     clearWarmups()
     const seq = ++intent.current
     const queue = await call(window.mylike.invoke('queueCreate', { accountId, source, mode, ...options }))
     if (seq === intent.current) await load(queue, seq)
   }
-  const resume = async (queue: QueueState) => {
+  const resume = async (queue: Pick<QueueState, 'accountId' | 'queueId'>) => {
     const seq = ++intent.current
     const next = await call(
       window.mylike.invoke('queueResume', { accountId: queue.accountId, queueId: queue.queueId })
@@ -217,7 +230,7 @@ export function usePlayback(
   const move = async (target: 'next' | 'previous' | number) => {
     const queue = current.current?.queue
     if (!queue) return
-    if (target !== 'next' && target !== queue.index + 1) galleryWarmup.current!.clear()
+    if (target !== 'next' && target !== queue.index + 1) clearWarmups()
     const seq = ++intent.current
     try {
       const next = await call(
@@ -289,6 +302,7 @@ export function usePlayback(
     const queue = current.current?.queue
     const seq = ++intent.current
     reader.current?.suspend()
+    cache.current.clear()
     clearWarmups()
     await flush()
     if (queue)

@@ -66,7 +66,7 @@ void (async () => {
       ),
     runningServiceWorkers: Object.keys(partition.serviceWorkers.getAllRunning()).length
   })
-  await invoke('releaseEngine')
+  await invoke('switchAccount', { accountId: (await invoke('snapshot')).data.activeAccountId })
   await pause(10_000)
   report('released10s', {
     runningServiceWorkers: Object.keys(partition.serviceWorkers.getAllRunning()).length

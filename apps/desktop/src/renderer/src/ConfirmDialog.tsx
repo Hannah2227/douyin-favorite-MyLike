@@ -1,3 +1,4 @@
+import { ActionLabel } from './ActionLabel'
 import { useEffect, useRef, type ReactNode } from 'react'
 
 export function ConfirmDialog({
@@ -38,7 +39,7 @@ export function ConfirmDialog({
           取消
         </button>
         <button className={danger ? 'danger-button' : 'primary'} disabled={busy} onClick={confirm}>
-          {busy ? '正在处理…' : confirmLabel}
+          <ActionLabel>{busy ? '正在处理…' : confirmLabel}</ActionLabel>
         </button>
       </div>
     </dialog>

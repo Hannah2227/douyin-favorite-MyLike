@@ -1,257 +1,312 @@
-.dashboard-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2.8fr) 76px;
-  grid-template-areas: 'identity metrics art';
-  align-items: center;
-  gap: 16px 22px;
-  padding: 16px 22px;
-  margin-bottom: 20px;
-  border: 1px solid var(--line);
-  border-radius: 15px;
-  overflow: hidden;
-  background: radial-gradient(ellipse at 85% 20%, var(--soft), transparent 62%), var(--surface);
-}
-.dashboard-hero-identity {
-  grid-area: identity;
-  min-width: 0;
-}
-.dashboard-hero h2 {
-  font-size: 22px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dashboard-hero-date {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 9px;
-  font-size: 11px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.dashboard-hero-art {
-  grid-area: art;
-  justify-self: end;
-  position: relative;
-  width: 76px;
-  height: 76px;
-  display: grid;
-  place-items: center;
-  transform: rotate(9deg);
-}
-.dashboard-hero-art::before {
-  content: '';
-  position: absolute;
-  inset: 2px;
-  border-radius: 50%;
-  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 50%, transparent), transparent 72%);
-  opacity: 0.28;
-}
-.dashboard-hero-art .brand-image {
-  position: relative;
-}
-.dashboard-hero-art i {
-  position: absolute;
-  inset: 4px;
-  border: 1px solid var(--line);
-  border-radius: 24px;
-  transform: rotate(15deg);
-}
-.dashboard-hero-art i:nth-child(2) {
-  inset: -7px;
-  border-style: dashed;
-  opacity: 0.55;
-  transform: rotate(-13deg);
-}
-@media (prefers-reduced-motion: no-preference) {
-  :root:not([data-motion='reduce']) .dashboard-hero-art::before {
-    animation: dashboard-glow 3.8s ease-in-out infinite;
-  }
-  :root:not([data-motion='reduce']) .dashboard-hero-art i {
-    animation: dashboard-rings 3.8s ease-in-out infinite;
-  }
-  :root:not([data-motion='reduce']) .dashboard-hero-art i:nth-child(2) {
-    animation-delay: -0.4s;
-  }
-  :root:not([data-motion='reduce']) .dashboard-hero-art .brand-image {
-    animation: dashboard-breathe 3.8s ease-in-out infinite;
-  }
-}
-@keyframes dashboard-breathe {
-  0%,
-  100% {
-    transform: scale(0.97) rotate(-4deg);
-  }
-  50% {
-    transform: scale(1.14) rotate(2deg);
-  }
-}
-@keyframes dashboard-glow {
-  50% {
-    opacity: 0.8;
-    scale: 1.24;
-  }
-}
-@keyframes dashboard-rings {
-  50% {
-    opacity: 0.82;
-    scale: 1.15;
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
-  }
-}
-.dashboard-chart-card {
-  margin-bottom: 26px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 20px;
-  background: var(--surface);
-  min-width: 0;
-}
-.dashboard-bar-card {
-  padding-block: 16px;
-}
-.dashboard-bar-card .dashboard-section-title {
-  margin-bottom: 12px;
-}
-.dashboard-chart-card .dashboard-section-title > span {
-  font-size: 10px;
-  color: var(--subtle);
-  margin-left: auto;
-}
-.dashboard-anniversary {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-.anniversary-work {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: start;
-  min-width: 0;
-  gap: 6px;
-  padding: 7px;
-  text-align: left;
-}
-.anniversary-cover {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  overflow: hidden;
-  border-radius: 7px;
-  background: var(--surface2);
-  color: var(--subtle);
-}
-.anniversary-work > strong {
-  width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  font-weight: 600;
-}
-.anniversary-work > span {
-  color: var(--muted);
-  font-size: 11px;
-}
-@container dashboard (max-width: 640px) {
-  .dashboard-anniversary {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-@container dashboard (max-width: 390px) {
-  .dashboard-anniversary {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
 .chart-pagination {
   display: flex;
-  flex-shrink: 0;
   align-items: center;
-  gap: 5px;
+  flex-shrink: 0;
+  gap: 7px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .chart-pagination button {
   display: grid;
   place-items: center;
-  padding: 3px 5px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  border-radius: 9px;
+  padding: 6px;
 }
+
 .collection-chart {
-  height: 112px;
+  --line-color: color-mix(in srgb, var(--muted) 15%, transparent);
+  --plot-height: clamp(98px, 15vh, 184px);
   display: flex;
+  align-items: stretch;
+  justify-content: safe center;
   overflow-x: auto;
-  padding-bottom: 6px;
-  justify-content: space-around;
-  gap: 14px;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  padding: 0 0 6px;
+  gap: clamp(4px, 0.8cqw, 16px);
+  background: repeating-linear-gradient(
+      to top,
+      var(--line-color) 0 1px,
+      transparent 1px calc(var(--plot-height) / 4)
+    )
+    left 26px / 100% var(--plot-height) no-repeat;
 }
 .chart-column {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  flex: 1 0 44px;
-  max-width: 76px;
+  position: relative;
+  isolation: isolate;
+  flex: 1 0 62px;
+  min-width: 62px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  min-width: 44px;
-  border-radius: 5px;
-}
-.chart-column:focus-visible {
-  outline: 1px solid var(--accent);
-}
-.collection-chart-months {
-  gap: clamp(4px, 1vw, 14px);
+  gap: 10px;
+  padding: 26px 0 4px;
+  border: none;
+  border-radius: 12px;
+  background: none;
+  font-variant-numeric: tabular-nums;
 }
 .collection-chart-months .chart-column {
-  flex-basis: 30px;
-  min-width: 30px;
+  min-width: var(--month-width);
+  flex-basis: var(--month-width);
 }
-.chart-column strong {
-  font-size: 12px;
-  color: var(--muted);
-  font-weight: 500;
+.chart-column:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .chart-track {
-  height: 90px;
-  flex: 1;
-  width: 65%;
-  min-width: 8px;
-  max-width: 35px;
-  display: flex;
-  align-items: flex-end;
-  border-bottom: 1px solid var(--line);
-  background: linear-gradient(0deg, var(--soft), transparent);
+  position: relative;
+  display: block;
+  height: var(--plot-height);
+  width: clamp(14px, 46%, 44px);
+  flex: none;
 }
 .chart-column i {
   display: block;
-  width: 100%;
-  border-radius: 4px 4px 0 0;
-  background: #ff6488;
-  min-height: 0;
+  position: absolute;
+  inset: 0;
+  border-radius: 9px 9px 3px 3px;
+  background: linear-gradient(
+    to top,
+    color-mix(in srgb, var(--accent) 30%, var(--surface)),
+    color-mix(in srgb, var(--accent) 78%, var(--surface))
+  );
+  transform-origin: bottom;
+  transform: scaleY(var(--ratio));
+  animation: grow-column 480ms cubic-bezier(0.2, 0.76, 0.22, 1) var(--delay) backwards;
+  transition:
+    transform 0.35s cubic-bezier(0.2, 0.76, 0.22, 1),
+    filter 0.16s;
+}
+.chart-column[data-peak] i {
+  background: linear-gradient(to top, var(--accent), #ff859f);
+}
+.chart-column strong {
+  position: absolute;
+  bottom: calc(100% * var(--ratio));
+  left: 50%;
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--text);
+  transform: translateX(-50%);
+  transition:
+    bottom 0.35s cubic-bezier(0.2, 0.76, 0.22, 1),
+    color 0.16s;
+  animation: show-count 0.26s ease-out calc(var(--delay) + 170ms) backwards;
+}
+.chart-column[data-empty] strong {
+  color: var(--subtle);
+  font-weight: 400;
+}
+.chart-column:is([data-peak], :hover, :focus-visible) strong,
+.chart-column:is(:hover, :focus-visible) .chart-label {
+  color: var(--accent);
 }
 .chart-label {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 11px;
-  color: var(--subtle);
+  color: var(--muted);
+  line-height: 16px;
 }
-.brand-image {
-  object-fit: contain;
-  flex-shrink: 0;
+.chart-column:is(:hover, :focus-visible):enabled {
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
-@container dashboard (max-width: 720px) {
-  .dashboard-hero {
-    grid-template-columns: minmax(0, 1fr) 76px;
-    grid-template-areas:
-      'identity art'
-      'metrics metrics';
-    row-gap: 10px;
+.chart-column:is(:hover, :focus-visible) i {
+  filter: saturate(1.3) brightness(1.06);
+}
+@keyframes grow-column {
+  from {
+    transform: scaleY(0);
+  }
+}
+@keyframes show-count {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 5px);
+  }
+}
+.dash-duo {
+  display: grid;
+  gap: var(--section-gap);
+  grid-template-columns: minmax(0, 1fr);
+}
+.dash-duo:has(.flashback) {
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+}
+.dash-duo .dashboard-chart-card {
+  margin-bottom: 0;
+}
+.leaders {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(5, auto);
+  gap: 4px clamp(12px, 3.3cqw, 58px);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.leader {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) minmax(28px, 1fr) minmax(32px, auto);
+  gap: var(--control-gap);
+  align-items: center;
+  min-width: 0;
+  min-height: clamp(24px, 3.3vh, 38px);
+  padding: 4px 5px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.leader > span:first-child {
+  font-size: 12px;
+  color: var(--muted);
+}
+.leader:nth-child(-n + 3) > span:first-child {
+  color: var(--accent);
+  font-weight: 650;
+}
+.leader strong {
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+.leader > span:last-child {
+  text-align: right;
+  font-weight: 600;
+}
+.leader i,
+.leader b {
+  display: block;
+  border-radius: 5px;
+  height: 5px;
+  background: var(--line);
+}
+.leader b {
+  background: linear-gradient(90deg, #ff487c, #ffa18e);
+}
+.flashback {
+  isolation: isolate;
+  position: relative;
+  border-radius: 22px;
+  min-height: 182px;
+  overflow: hidden;
+  background: linear-gradient(120deg, #603558, #cd795a);
+}
+.flashback > .cover-artwork {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  display: block;
+}
+.flashback > .cover-artwork svg {
+  display: none;
+}
+.flashback .anniversary-work,
+.flashback .anniversary-work:hover:enabled {
+  border: 0;
+  padding: var(--section-gap) var(--card-pad) 36px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  height: 100%;
+  color: white;
+  background: linear-gradient(#1511228f, transparent 40%, #161325ec);
+  gap: 7px;
+}
+
+.memory-heading {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 18px;
+  font-weight: 650;
+}
+.memory-heading small {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 400;
+}
+.memory-year {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+}
+.memory-year .type-badge {
+  position: static;
+}
+.anniversary-work strong {
+  font-size: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.memory-tabs {
+  position: absolute;
+  bottom: 7px;
+  left: var(--card-pad);
+  display: flex;
+}
+.memory-tabs button {
+  border: 0;
+  padding: 9px 3px;
+  background: none;
+}
+.memory-tabs button:before {
+  content: '';
+  width: 10px;
+  height: 4px;
+  border-radius: 4px;
+  background: #fff8;
+}
+.memory-tabs button[aria-pressed='true']:before {
+  background: white;
+  width: 24px;
+}
+@container dashboard (max-width:900px) {
+  .leader {
+    gap: 6px;
+    grid-template-columns: 17px minmax(0, 1.6fr) minmax(20px, 1fr) minmax(26px, auto);
+    font-size: 12px;
+  }
+  .dash-duo:has(.flashback) {
+    grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
+  }
+}
+
+.leader b {
+  transform-origin: left;
+  animation: grow-amount 0.55s cubic-bezier(0.22, 0.8, 0.3, 1) backwards;
+  transition: width 0.32s ease;
+}
+@keyframes grow-amount {
+  from {
+    transform: scaleX(0);
+  }
+}
+@container dashboard (max-width:730px) {
+  .dash-duo:has(.flashback) {
+    grid-template-columns: 1fr;
+  }
+}
+@container dashboard (max-width:470px) {
+  .leaders {
+    grid-auto-flow: row;
+    grid-template-rows: none;
+    grid-template-columns: 1fr;
   }
 }

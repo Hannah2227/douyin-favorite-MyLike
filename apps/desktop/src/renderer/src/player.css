@@ -1,9 +1,9 @@
-:root[data-theme='dark'] .player-shell {
+:root:is([data-theme='dark'], [data-theme='classic']) .player-shell {
   --player-bg: var(--bg);
   --player-panel: var(--surface);
   --player-raised: var(--surface2);
   --player-line: var(--line);
-  --player-stage: radial-gradient(ellipse at center, var(--surface2) 0%, var(--surface) 50%, var(--bg) 85%);
+  --player-stage: var(--bg);
 }
 .player-view {
   --surface: var(--player-panel, #202024);

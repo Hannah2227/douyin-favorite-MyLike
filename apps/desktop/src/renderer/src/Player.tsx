@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import {
   ArrowLeft,
   ChevronLeft,
@@ -11,12 +11,12 @@ import {
   SkipBack,
   SkipForward,
   ListVideo,
+  PictureInPicture2,
+  Pin,
+  PinOff,
   Maximize,
   Minimize,
   RotateCcw,
-  Heart,
-  Star,
-  FolderOpen,
   MessageCircle,
   X
 } from 'lucide-react'
@@ -28,10 +28,12 @@ import { MediaCaption, SeekBar, SpeedMenu, WorkLinkDialog } from './PlayerContro
 import { PreparedVideo } from './PreparedVideo'
 import { GalleryPhoto } from './GalleryPhoto'
 import { GALLERY_PRELOAD_LIMIT } from './gallery-warmup'
-import './player.css'
+import { WorkActions } from './WorkActions'
+import { usePlayerWheel } from './usePlayerWheel'
 import { usePlayerShortcuts } from './usePlayerShortcuts'
 import { keyLabel, type ShortcutAction } from '../../shared/preferences'
 import { FavoriteDialog } from './FavoriteDialog'
+import { useSmallDrag } from './useSmallDrag'
 import { LocalLibraryDialog } from './LocalLibraryDialog'
 import { call } from './api'
 
@@ -49,6 +51,9 @@ type Props = {
   queueOpen: boolean
   setQueueOpen: (open: boolean) => void
   fullscreenRoot: RefObject<HTMLDivElement | null>
+  small: import('../../shared/contracts').SmallState
+  changeSmall: () => Promise<void>
+  onManualSlide: () => void
   fullscreenActive: boolean
   clean: boolean
   setClean: (clean: boolean) => void
@@ -71,6 +76,9 @@ export function Player({
   queueOpen,
   setQueueOpen,
   fullscreenRoot,
+  small,
+  changeSmall,
+  onManualSlide,
   fullscreenActive,
   clean,
   setClean,
@@ -101,6 +109,7 @@ export function Player({
   const [workLinkOpen, setWorkLinkOpen] = useState(false)
   const commentsButton = useRef<HTMLButtonElement>(null)
   const [localLibraryOpen, setLocalLibraryOpen] = useState(false)
+  const [folderRevision, refreshFolders] = useState(0)
   const [inLocalLibrary, setInLocalLibrary] = useState(false)
   const [localNotice, setLocalNotice] = useState('')
   const showDouyinActions = !queue.source || queue.source === 'likes' || queue.source === 'favorites'
@@ -130,7 +139,27 @@ export function Player({
     return () => {
       current = false
     }
-  }, [queue.accountId, work.id, libraryRevision])
+  }, [queue.accountId, work.id, libraryRevision, folderRevision])
+  // Mark once per queue revision. Resuming after a manual removal in this
+  // same player must not immediately put the work back.
+  const marked = useRef(false)
+  const markWatched = () => {
+    if (marked.current || !queue.trackWatched || queue.completed || !playback.isCurrent(scope)) return
+    marked.current = true
+    void call(
+      window.mylike.invoke('queueWatched', {
+        accountId: queue.accountId,
+        queueId: queue.queueId,
+        revision: queue.revision,
+        workId: work.id
+      })
+    ).catch(() => {
+      if (playback.isCurrent(scope)) {
+        marked.current = false
+        setLocalNotice('未能保存已看记录')
+      }
+    })
+  }
   const lastVolume = useRef(preferences.volume || 0.7)
   const hint = (id: ShortcutAction, text: string) =>
     preferences.shortcuts[id] === 'None' ? text : `${text} (${keyLabel(preferences.shortcuts[id])})`
@@ -149,6 +178,9 @@ export function Player({
   const gallery = (media?.work.mediaType ?? work.mediaType) === 'gallery',
     slide = media?.images[image],
     source = gallery ? slide?.liveUrl : media?.videos[candidate]
+  useEffect(() => {
+    if (gallery && playing && ready && !source && decodedPhoto === image && !mediaError) markWatched()
+  }, [gallery, playing, ready, source, decodedPhoto, image, mediaError])
   const showPhoto = !source || !liveFrame ? decodedPhoto : liveStill && decodedPhoto === image ? image : null
   const photoCount = media?.images.length ?? 0
   const reserveNextGallery = playback.view?.reserveNextGalleryPhoto ? 1 : 0
@@ -209,7 +241,10 @@ export function Player({
   }
   const changeSlide = (index: number, manual = false) => {
     if (index === imageRef.current || !media?.images[index]) return
-    if (manual) setSlidePinned(true)
+    if (manual) {
+      setSlidePinned(true)
+      onManualSlide()
+    }
     liveHold.current = null
     setLiveStill(false)
     setLiveFrame(false)
@@ -290,8 +325,12 @@ export function Player({
       }
     }
   }, [source, gallery ? image : 0])
-  useEffect(() => {
+  useLayoutEffect(() => {
     const audio = music.current
+    if (audio && media?.music) {
+      disposed.current.delete(audio)
+      audio.src = media.music
+    }
     return () => {
       if (audio) {
         disposed.current.add(audio)
@@ -365,6 +404,7 @@ export function Player({
       element.currentTime = Math.max(0, Math.min(element.duration, element.currentTime + amount))
   }
   const fullscreen = () => {
+    if (small.active) return void changeSmall()
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
     else void fullscreenRoot.current?.requestFullscreen().catch(() => {})
   }
@@ -431,11 +471,11 @@ export function Player({
     } else updatePreferences({ volume: lastVolume.current })
   }
   useEffect(() => {
-    if (!preferences.pauseOnBlur) return
+    if (small.active || !preferences.pauseOnBlur) return
     const blur = () => pause()
     window.addEventListener('blur', blur)
     return () => window.removeEventListener('blur', blur)
-  }, [preferences.pauseOnBlur])
+  }, [preferences.pauseOnBlur, small.active])
   const carousel = () => {
     if (!gallery) return
     if (!slidePinned) setSlidePinned(true)
@@ -467,26 +507,26 @@ export function Player({
           ? media && image + 1 < media.images.length && changeSlide(image + 1, true)
           : seek(preferences.seekStep),
       fullscreen,
-      queue: toggleQueue,
-      clean: () => changeClean(!clean),
+      queue: () => !small.active && toggleQueue(),
+      clean: () => !small.active && changeClean(!clean),
       continuous: () => updatePreferences({ continuous: !preferences.continuous }),
       rateCycle: cycleSpeed,
       mute: toggleMute,
-      original: toggleComments,
-      favorite: openFavorite,
-      unlike: cancelLike
+      original: () => !small.active && toggleComments(),
+      favorite: () => !small.active && openFavorite(),
+      unlike: () => !small.active && cancelLike()
     },
     stage,
     back,
     () => {
-      if (clean) setClean(false)
+      if (small.active) void changeSmall()
+      else if (clean) setClean(false)
       else if (commentsOpen) closeComments()
       else return false
       return true
     }
   )
-  const wheelAction = useRef<(delta: number) => void>(() => {})
-  wheelAction.current = (delta) => {
+  usePlayerWheel(stage, (delta) => {
     if (!preferences.wheelNavigation || document.querySelector('dialog[open]') || !playback.isCurrent(scope))
       return
     const direction = delta > 0 ? 'next' : 'previous'
@@ -496,38 +536,13 @@ export function Player({
     )
       return
     if (playback.acceptWheel()) move(direction)
-  }
-  useEffect(() => {
-    let delta = 0,
-      at = 0
-    const node = stage.current
-    const wheel = (event: WheelEvent) => {
-      if (
-        event.ctrlKey ||
-        event.metaKey ||
-        Math.abs(event.deltaX) > Math.abs(event.deltaY) ||
-        !(event.target instanceof Element) ||
-        !event.target.closest('.stage') ||
-        !!event.target.closest('.media-caption')
-      )
-        return
-      event.preventDefault()
-      if (Date.now() - at > 250 || Math.sign(delta) !== Math.sign(event.deltaY)) delta = 0
-      at = Date.now()
-      delta += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1)
-      if (Math.abs(delta) >= 80) {
-        wheelAction.current(delta)
-        delta = 0
-      }
-    }
-    node?.addEventListener('wheel', wheel, { passive: false })
-    return () => node?.removeEventListener('wheel', wheel)
-  }, [])
+  })
+  const dragHandlers = useSmallDrag(small.active)
   const hasContent = !!source || !!slide
   return (
     <section
       ref={stage}
-      className={`player-view${queueOpen && !clean ? ' queue-visible' : ''}${clean ? ' is-clean' : ''}`}
+      className={`player-view${small.active ? ' small-player' : ''}${queueOpen && !clean ? ' queue-visible' : ''}${clean ? ' is-clean' : ''}`}
       aria-label="播放器"
     >
       <header className="player-heading">
@@ -545,7 +560,7 @@ export function Player({
         </div>
       )}
       <div className="player-body">
-        <div className="stage">
+        <div className="stage" {...dragHandlers}>
           {!media && !error && (
             <div className="stage-message">
               <LoaderCircle className="spin" size={30} />
@@ -578,7 +593,6 @@ export function Player({
               aria-label="当前视频"
               aria-hidden={gallery && showPhoto !== null}
               onClick={() => (playingRef.current ? pause() : play())}
-              onDoubleClick={fullscreen}
               autoPlay={playing && !queue.completed}
               loop={!gallery && !preferences.continuous}
               playsInline
@@ -609,7 +623,10 @@ export function Player({
                 }
                 if (!playingRef.current) play()
               }}
-              onPlaying={({ currentTarget }) => revealLive(currentTarget)}
+              onPlaying={({ currentTarget }) => {
+                if (currentTarget === video.current && !currentTarget.paused) markWatched()
+                revealLive(currentTarget)
+              }}
               onPause={(event) => {
                 if (gallery && (event.currentTarget.ended || liveHold.current !== null)) return
                 if (!disposed.current.has(event.currentTarget) && playingRef.current) pause()
@@ -660,7 +677,6 @@ export function Player({
                   visible={showPhoto === index}
                   live={!!source && (index === image || index === decodedPhoto)}
                   toggle={() => (playingRef.current ? pause() : play())}
-                  fullscreen={fullscreen}
                   report={
                     index === image
                       ? (state) => {
@@ -686,7 +702,6 @@ export function Player({
             <audio
               key={media.music}
               ref={music}
-              src={media.music}
               autoPlay={playing && !queue.completed}
               loop={!preferences.continuous}
               onLoadedMetadata={(event) => {
@@ -776,8 +791,10 @@ export function Player({
             </div>
           )}
         </div>
-        {queueOpen && <QueuePanel queue={queue} jump={move} close={() => setQueueOpen(false)} />}
-        {commentsOpen && !clean && (
+        {!small.active && queueOpen && (
+          <QueuePanel queue={queue} jump={move} close={() => setQueueOpen(false)} />
+        )}
+        {!small.active && commentsOpen && !clean && (
           <CommentsPanel
             scope={{
               accountId: queue.accountId,
@@ -878,74 +895,26 @@ export function Player({
               />
               清屏
             </label>
-            <button
-              type="button"
-              className={inLocalLibrary ? 'local-library-control is-saved' : 'local-library-control'}
-              aria-label={inLocalLibrary ? '管理本地归类' : '加入本地库'}
-              aria-haspopup="dialog"
-              title={inLocalLibrary ? '已在本地库，管理文件夹' : '加入本地库'}
-              onClick={() => {
+            <WorkActions
+              inLocalLibrary={inLocalLibrary}
+              openLocal={() => {
                 pause()
                 setLocalNotice('')
                 setLocalLibraryOpen(true)
               }}
-            >
-              <FolderOpen size={19} />
-            </button>
-            <button
-              type="button"
-              aria-label="抖音作品链接"
-              aria-haspopup="dialog"
-              title="抖音作品链接"
-              onClick={() => setWorkLinkOpen(true)}
-            >
-              <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M13 4.5a1 1 0 0 1 1.7-.7l7.1 7.1a1 1 0 0 1 0 1.4l-7.1 7.1a1 1 0 0 1-1.7-.7v-3.2c-4.7.1-7.7 1.4-10.5 4.1-.5.5-1.3.1-1.2-.6C2.5 13 6.2 8.6 13 8.1V4.5Z" />
-              </svg>
-            </button>
-            {showDouyinActions && (
-              <>
-                <button
-                  className={`favorite-control${collected ? ' is-collected' : ''}`}
-                  aria-label={queue.source === 'favorites' ? '取消当前收藏' : '收藏当前作品'}
-                  aria-pressed={collected}
-                  title={hint(
-                    'favorite',
-                    queue.source === 'favorites'
-                      ? collected
-                        ? '取消当前收藏（需确认）'
-                        : '已取消收藏'
-                      : collected
-                        ? '已收藏，添加至收藏夹'
-                        : '收藏 / 选择收藏夹'
-                  )}
-                  disabled={unlikeBusy || (queue.source === 'favorites' && !collected)}
-                  onClick={openFavorite}
-                >
-                  <Star size={19} fill="currentColor" />
-                </button>
-                <button
-                  type="button"
-                  className={`like-control${liked === null ? ' is-unknown' : liked ? ' is-liked' : ''}`}
-                  aria-label={liked === null ? '点赞状态未取得' : liked ? '取消当前点赞' : '点赞当前作品'}
-                  aria-pressed={liked ?? undefined}
-                  title={
-                    liked === null
-                      ? '抖音没有返回点赞状态'
-                      : liked
-                        ? hint(
-                            'unlike',
-                            preferences.confirmUnlike ? '取消当前点赞（需确认）' : '取消当前点赞'
-                          )
-                        : '点赞当前作品'
-                  }
-                  disabled={unlikeBusy || liked === null}
-                  onClick={liked ? cancelLike : like}
-                >
-                  <Heart size={19} fill="currentColor" />
-                </button>
-              </>
-            )}
+              openLink={() => setWorkLinkOpen(true)}
+              showDouyinActions={showDouyinActions}
+              source={queue.source}
+              collected={collected}
+              liked={liked}
+              unlikeBusy={unlikeBusy}
+              hint={hint}
+              confirmUnlike={preferences.confirmUnlike}
+              confirmUnfavorite={preferences.confirmUnfavorite}
+              openFavorite={openFavorite}
+              cancelLike={cancelLike}
+              like={like}
+            />
             <button
               ref={commentsButton}
               aria-label="查看评论"
@@ -968,7 +937,21 @@ export function Player({
               hint={hint('rateCycle', '倍速循环（0.75x–2x）')}
               change={(speed) => updatePreferences({ speed })}
             />
-            <label title="音量">
+            {small.active && (
+              <div className="small-tools">
+                <button
+                  aria-label={small.pinned ? '取消置顶' : '窗口置顶'}
+                  title={small.pinned ? '取消置顶' : '窗口置顶'}
+                  onClick={() => void window.mylike.smallWindow(small.pinned ? 'unpin' : 'pin')}
+                >
+                  {small.pinned ? <Pin size={15} /> : <PinOff size={15} />}
+                </button>
+                <button title="退出小窗 (Esc)" aria-label="退出小窗" onClick={changeSmall}>
+                  <PictureInPicture2 size={16} />
+                </button>
+              </div>
+            )}
+            <label className="volume-control" title="音量">
               <button
                 aria-label={preferences.volume === 0 ? '恢复音量' : '静音'}
                 title={hint('mute', '静音 / 恢复音量')}
@@ -986,6 +969,9 @@ export function Player({
                 onChange={(event) => updatePreferences({ volume: Number(event.target.value) })}
               />
             </label>
+            <button aria-label="小窗播放" title="小窗播放" onClick={changeSmall}>
+              <PictureInPicture2 size={18} />
+            </button>
             <button
               aria-label={fullscreenActive ? '退出全屏' : '全屏'}
               title={hint('fullscreen', fullscreenActive ? '退出全屏' : '全屏')}
@@ -1005,14 +991,14 @@ export function Player({
           confirmRemoval={preferences.confirmLocalRemoval}
           close={() => setLocalLibraryOpen(false)}
           saved={() => {
-            setInLocalLibrary(true)
+            refreshFolders((v) => v + 1)
             setLocalNotice('已保存到本地库')
             setLocalLibraryOpen(false)
           }}
-          removed={(skipConfirmation) => {
+          removed={(skipConfirmation, stillIncluded) => {
             if (skipConfirmation) updatePreferences({ confirmLocalRemoval: false })
-            setInLocalLibrary(false)
-            setLocalNotice('已从本地库移除')
+            refreshFolders((v) => v + 1)
+            setLocalNotice(stillIncluded ? '已移出所选文件夹' : '已从本地库移除')
             setLocalLibraryOpen(false)
           }}
         />

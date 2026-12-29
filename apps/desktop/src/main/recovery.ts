@@ -1,3 +1,4 @@
+import { rateLimitMessage } from '../shared/task-recovery'
 import type { RecoveryState } from '../shared/recovery-state'
 import { AppError } from './errors'
 import { retryableRead, rebuildReadPage, readRetryDelay } from './read-recovery'
@@ -20,7 +21,7 @@ export class RecoveryGate {
     if (entry && entry.state.retryAt > this.now())
       throw new AppError(
         entry.state.code,
-        '抖音暂时无法处理这项操作，请稍后重试。',
+        entry.state.code === 'RATE_LIMITED' ? rateLimitMessage : '抖音暂时无法处理这项操作，请稍后重试。',
         undefined,
         entry.state.retryAt
       )

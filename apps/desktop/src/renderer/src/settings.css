@@ -6,7 +6,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 22px;
+  margin-bottom: var(--section-gap);
 }
 .settings-top > span {
   font-size: 12px;
@@ -49,8 +49,8 @@
 }
 .settings-layout {
   display: grid;
-  grid-template-columns: 136px minmax(0, 1fr);
-  gap: 24px;
+  grid-template-columns: clamp(150px, 15vw, 210px) minmax(0, 1fr);
+  gap: var(--section-gap);
   align-items: start;
 }
 .settings-nav {
@@ -59,7 +59,8 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 4px 0;
+  padding: 10px;
+  border: 1px solid var(--line);
 }
 .settings-nav button {
   padding: 10px 12px;
@@ -75,10 +76,10 @@
 }
 .settings-content {
   min-width: 0;
-  max-width: 960px;
+  max-width: 100%;
 }
 .settings-content .panel {
-  padding: 22px;
+  padding: var(--card-pad);
 }
 .settings-content .panel-actions {
   flex-wrap: wrap;
@@ -125,8 +126,8 @@
   gap: 5px;
 }
 .settings-content .setting-row {
-  gap: 22px;
-  padding: 18px 0;
+  gap: var(--section-gap);
+  padding: 16px 0;
 }
 .settings-content .setting-row > span:first-child {
   font-size: 12px;
@@ -211,4 +212,75 @@
     margin-left: auto;
     flex-wrap: wrap;
   }
+}
+
+.theme-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 124px), 1fr));
+  gap: 14px;
+  margin: 20px 0 8px;
+}
+.theme-previews .sample {
+  flex-direction: column;
+  align-items: stretch;
+  border-radius: 15px;
+  padding: 7px;
+  background: transparent;
+  gap: 8px;
+  font-size: 13px;
+}
+.theme-previews .sample[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.sample > span:last-child {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 6px;
+}
+.sample > span:last-child svg:last-child:not(:first-child) {
+  margin-left: auto;
+}
+.sample-classic {
+  --preview-bg: #13131a;
+  --preview-sidebar: #1a1a21;
+  --preview-panel: #2b2b31;
+}
+.sample-dark {
+  --preview-bg: #181818;
+  --preview-sidebar: #1c1c1b;
+  --preview-panel: #363636;
+}
+.sample-light {
+  --preview-bg: #f2f3f7;
+  --preview-sidebar: #f3f4f8;
+  --preview-panel: #fff;
+}
+.sample .mock {
+  background: var(--preview-bg);
+  display: grid;
+  grid-template-columns: 12% repeat(3, 1fr);
+  grid-template-rows: 45% 1fr;
+  gap: 6px;
+  padding: 9px 10%;
+  height: clamp(72px, 10vh, 122px);
+  border-radius: 11px;
+}
+.mock:before {
+  content: '';
+  grid-row: 1/3;
+  border-radius: 7px;
+  background: radial-gradient(circle at center 22%, #fc4975 3px, transparent 4px), var(--preview-sidebar);
+}
+.mock i:first-child {
+  grid-column: 2/5;
+  background: linear-gradient(125deg, #302f67, #ed92a2);
+}
+.sample-light .mock i:first-child {
+  background: linear-gradient(125deg, #f9ebdc, #fa8b9c);
+}
+.mock i {
+  border-radius: 5px;
+  background: var(--preview-panel);
 }

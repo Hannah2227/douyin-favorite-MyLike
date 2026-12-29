@@ -1,5 +1,5 @@
 import type { RecoveryState } from './recovery-state'
-import { taskRecovery, type RecoveryAction } from './task-recovery'
+import { rateLimitMessage, taskRecovery, type RecoveryAction } from './task-recovery'
 
 export interface PresentableTask {
   accountId: string
@@ -114,6 +114,15 @@ export function taskPresentation(
   }
   const code = confirmed(task.errorCode) ? null : task.errorCode
   const recovery = taskRecovery(code)
+  const limited =
+    code === 'RATE_LIMITED' ||
+    options.recovery?.some(
+      (r) =>
+        r.accountId === task.accountId &&
+        operations.includes(r.operation) &&
+        r.code === 'RATE_LIMITED' &&
+        r.retryAt > (options.now ?? Date.now())
+    )
   if (unknown) {
     const failure =
       options.resultCheckError && !confirmed(options.resultCheckError.code, options.resultCheckError.at)
@@ -135,7 +144,9 @@ export function taskPresentation(
   if (waitingSeconds && (!recovery || recovery.action === 'retry'))
     return {
       badge: '暂时无法继续',
-      message: '抖音暂时无法提供所需内容，已保存的内容可以正常浏览。请稍后再试。',
+      message: limited
+        ? rateLimitMessage
+        : '抖音暂时无法提供所需内容，已保存的内容可以正常浏览。请稍后再试。',
       tone: 'normal',
       action: 'retry',
       actionLabel: '稍后重试（' + waitingSeconds + ' 秒）',

@@ -14,6 +14,10 @@ export function purgeAccountRows(db: DatabaseSync, accountId: string): void {
       .all()
       .map((row) => String(row.name))
   )
+  if (tables.has('playback_queues'))
+    db.prepare(
+      "DELETE FROM settings WHERE key IN (SELECT 'playbackWindow:'||id FROM playback_queues WHERE accountId=?)"
+    ).run(accountId)
   for (const table of [
     'unlike_tasks',
     'saved_tasks',

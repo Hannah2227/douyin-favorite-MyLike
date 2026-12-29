@@ -45,6 +45,19 @@ const favorite = {
 function fixture(blocked: string) {
   const call = vi.fn(async (method: string, input: any) => {
     switch (method) {
+      case 'appSnapshot':
+        return {
+          activeAccountId: 'a',
+          accounts: [],
+          theme: 'dark',
+          collection: like,
+          favorites: favorite,
+          favoritesUpdate: null,
+          unlike: null,
+          playback: null,
+          playbackPreferences: playbackPreferencesSchema.parse({}),
+          appPreferences: appPreferencesSchema.parse({})
+        }
       case 'accounts':
         return [
           {
@@ -59,6 +72,7 @@ function fixture(blocked: string) {
         ]
       case 'setting':
         return input.key === 'activeAccount' ? 'a' : 'dark'
+      case 'activeAccount':
       case 'bindAccount':
         return { id: 'a', remoteId: 'remote-a', nickname: 'A', name: 'A' }
       case 'collection':
@@ -109,10 +123,8 @@ function fixture(blocked: string) {
 it.each([
   ['collectionStart', { accountId: 'a', mode: 'update' }, 'likes'],
   ['collectionControl', { accountId: 'a', taskId: 'likes-task', action: 'resume' }, 'likes'],
-  ['collectPage', { accountId: 'a', continue: true }, 'likes'],
   ['favoritesStart', { accountId: 'a' }, 'folderItems'],
-  ['favoritesControl', { accountId: 'a', taskId: 'favorites-task', action: 'resume' }, 'folderItems'],
-  ['favoritesProbe', { accountId: 'a' }, 'folderItems']
+  ['favoritesControl', { accountId: 'a', taskId: 'favorites-task', action: 'resume' }, 'folderItems']
 ] as const)(
   'checks %s before changing a task or issuing an identity request',
   async (command, input, blocked) => {

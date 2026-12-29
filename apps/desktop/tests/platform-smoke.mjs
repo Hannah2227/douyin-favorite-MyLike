@@ -60,7 +60,7 @@ try {
     await pause(4000)
   }
   console.log(JSON.stringify({ anonymousEngine: await metrics() }))
-  await invoke('releaseEngine')
+  await invoke('switchAccount', { accountId: (await invoke('snapshot')).data.activeAccountId })
   await pause(10_000)
   console.log(
     JSON.stringify({

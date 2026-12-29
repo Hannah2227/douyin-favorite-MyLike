@@ -77,6 +77,75 @@ afterEach(async () => {
 })
 
 describe('durable collection tasks', () => {
+  it('rejects page writes until the paused task is explicitly resumed', () => {
+    const { store } = setup()
+    start(store)
+    page(store, '0', '100', [work('1')])
+    const paused = store.call('updateCollection', {
+      accountId: 'a',
+      taskId: 'task',
+      status: 'paused',
+      reason: 'empty',
+      errorCode: 'NO_AVAILABLE_ITEMS'
+    })
+    const input = {
+      accountId: 'a',
+      taskId: 'task',
+      remoteId: 'remote-a',
+      checkpointCursor: '100',
+      requestCursor: '50',
+      traversedCursors: ['100', '90', '80', '70', '60', '50'],
+      cursor: '40',
+      items: [work('2')],
+      hasMore: true
+    }
+    expect(() => store.call('saveCollectionPage', input)).toThrow()
+    expect(store.call('collection', { accountId: 'a' })).toEqual(paused)
+    const running = store.call('updateCollection', {
+      accountId: 'a',
+      taskId: 'task',
+      status: 'running',
+      reason: null
+    })
+    for (const patch of [
+      { remoteId: 'wrong-account' },
+      { checkpointCursor: '99' },
+      { traversedCursors: ['100', '90', '80', '70', '60', '55', '50'] }
+    ]) {
+      expect(() => store.call('saveCollectionPage', { ...input, ...patch })).toThrow()
+      expect(store.call('collection', { accountId: 'a' })).toEqual(running)
+      expect(store.call('query', query).total).toBe(1)
+    }
+    expect(store.call('saveCollectionPage', input)).toMatchObject({
+      status: 'running',
+      cursor: '40',
+      pages: 2,
+      errorCode: null
+    })
+    expect(store.call('query', query).total).toBe(2)
+  })
+  it('rejects a late page after the likes task is stopped', () => {
+    const { store } = setup()
+    start(store)
+    store.call('updateCollection', {
+      accountId: 'a',
+      taskId: 'task',
+      status: 'stopped',
+      reason: 'stop'
+    })
+    expect(() =>
+      store.call('saveCollectionPage', {
+        accountId: 'a',
+        taskId: 'task',
+        remoteId: 'remote-a',
+        requestCursor: '0',
+        cursor: '1',
+        items: [work('1')],
+        hasMore: true
+      })
+    ).toThrow()
+    expect(store.call('query', query).total).toBe(0)
+  })
   it('commits the full empty-page path with actual content and rejects later cycles through that path', () => {
     const { store } = setup()
     start(store)
@@ -514,42 +583,170 @@ describe('request scheduling and task control', () => {
     expect(cursors.at(-1)).toBe('99')
     expect(store.call('checkpoint', { accountId: 'a' })?.hasMore).toBe(false)
   })
+  it.each([false, true])(
+    'stops at five more pages and only saves a readable page (found: %s)',
+    async (found) => {
+      const path = [
+        '1750000000000',
+        '1749999978172',
+        '1749999901234',
+        '1749999863523',
+        '1749999805432',
+        '1749999799321'
+      ]
+      const { service, store, cursors } = serviceFixture(async (cursor) => {
+        if (cursor === '0') return { aweme_list: [{ aweme_id: '1' }], has_more: 1, max_cursor: path[0] }
+        const i = path.indexOf(cursor)
+        if (found && i === 5) return { aweme_list: [{ aweme_id: '2' }], has_more: 0, max_cursor: '0' }
+        return {
+          status_code: 0,
+          aweme_list: i % 2 ? [] : null,
+          has_more: 1,
+          max_cursor: path[i + 1] ?? '1749999671111'
+        }
+      })
+      await service.start('a', 'full')
+      await expect.poll(() => service.running).toBe(false)
+      expect(cursors).toEqual(['0', ...path.flatMap((v, i) => (i % 2 ? [v, v] : [v, v, v]))])
+      const task = store.call('collection', { accountId: 'a' })!
+      if (found) {
+        expect(task).toMatchObject({ status: 'completed', pages: 2, added: 2 })
+        return
+      }
+      expect(task).toMatchObject({
+        status: 'paused',
+        cursor: path[0],
+        pages: 1,
+        added: 1,
+        errorCode: 'NO_AVAILABLE_ITEMS'
+      })
+      expect(store.call('checkpoint', { accountId: 'a' })?.cursor).toBe(path[0])
+    }
+  )
+  it.each(['full', 'incremental', 'update'] as const)(
+    'keeps a page that recovers after two null lists in %s',
+    async (mode) => {
+      let reads = 0
+      const { service, store, cursors } = serviceFixture(async (cursor) => {
+        if (cursor === '0') return { aweme_list: [{ aweme_id: '1' }], has_more: 1, max_cursor: '90' }
+        if (cursor === '90') {
+          if (++reads <= 2) return { status_code: 0, aweme_list: null, has_more: 1, max_cursor: '80' }
+          return {
+            aweme_list: Array.from({ length: 20 }, (_, i) => ({ aweme_id: String(i + 2) })),
+            has_more: 1,
+            max_cursor: '80'
+          }
+        }
+        return { aweme_list: [{ aweme_id: '22' }], has_more: 0, max_cursor: '0' }
+      })
+      await service.start('a', mode)
+      await expect.poll(() => service.running).toBe(false)
+      expect(cursors).toEqual(['0', '90', '90', '90', '80', '80'])
+      expect(store.call('collection', { accountId: 'a' })).toMatchObject({ status: 'completed', added: 22 })
+    }
+  )
+  it('keeps works recovered by rereading a temporarily empty likes page', async () => {
+    let first = true
+    const { service, store, cursors } = serviceFixture(async (cursor) => {
+      if (first) {
+        first = false
+        return { status_code: 0, aweme_list: null, has_more: 1, max_cursor: '42' }
+      }
+      return cursor === '0'
+        ? { aweme_list: [{ aweme_id: '1' }], has_more: 1, max_cursor: '42' }
+        : { aweme_list: [{ aweme_id: '2' }], has_more: 0, max_cursor: '0' }
+    })
+    await service.start('a', 'full')
+    await expect.poll(() => service.running).toBe(false)
+    expect(cursors).toEqual(['0', '0', '42', '42'])
+    expect(store.call('collection', { accountId: 'a' })).toMatchObject({ status: 'completed', added: 2 })
+  })
+  it.each([true, false])('only follows a stable empty page cursor (stable: %s)', async (stable) => {
+    const next = ['42', '35', stable ? '35' : '30']
+    const { service, store, cursors } = serviceFixture(async (cursor) =>
+      cursor === '0'
+        ? { status_code: 0, aweme_list: null, has_more: 1, max_cursor: next.shift() }
+        : { aweme_list: [{ aweme_id: '2' }], has_more: 0, max_cursor: '0' }
+    )
+    await service.start('a', 'full')
+    await expect.poll(() => service.running).toBe(false)
+    expect(cursors).toEqual(['0', '0', '0', ...(stable ? ['35', '35'] : [])])
+    expect(store.call('collection', { accountId: 'a' })?.status).toBe(stable ? 'completed' : 'paused')
+  })
+  it('bounds alternating end markers and nonterminal empty pages', async () => {
+    let calls = 0
+    const { service, store, cursors } = serviceFixture(async () =>
+      ++calls % 2
+        ? { status_code: 0, aweme_list: [], has_more: 1, max_cursor: '42' }
+        : { status_code: 0, aweme_list: [], has_more: 0, max_cursor: '0' }
+    )
+    await service.start('a', 'full')
+    await expect.poll(() => service.running).toBe(false)
+    expect(cursors).toEqual(['0', '0', '0'])
+    expect(store.call('collection', { accountId: 'a' })).toMatchObject({ status: 'paused', cursor: '0' })
+  })
   it('bounds confirmed empty-page traversal and preserves the original anchor on pause and resume', async () => {
     const { service, store, releases, cursors } = serviceFixture(async (cursor) => ({
       aweme_list: cursor === '0' ? [{ aweme_id: '1' }] : [],
       has_more: 1,
-      max_cursor: String(Number(cursor) + 1)
+      max_cursor: cursor === '0' ? '9' : String(Number(cursor) - 1)
     }))
     await service.start('a', 'update')
     await expect.poll(() => service.running).toBe(false)
-    const path = ['1', '2', '3', '4', '5', '6'].flatMap((cursor) => [cursor, cursor])
+    const path = ['9', '8', '7', '6', '5', '4'].flatMap((v) => [v, v])
     expect(cursors).toEqual(['0', ...path])
     expect(store.call('collection', { accountId: 'a' })).toMatchObject({
       status: 'paused',
-      cursor: '1',
+      cursor: '9',
       pages: 1,
       errorCode: 'NO_AVAILABLE_ITEMS'
     })
-    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({ cursor: '1', hasMore: true })
+    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({ cursor: '9', hasMore: true })
     expect(releases()).toBeGreaterThan(0)
     await service.control('a', store.call('collection', { accountId: 'a' })!.id, 'resume')
     await expect.poll(() => service.running).toBe(false)
-    expect(cursors.slice(13)).toEqual(path)
+    expect(cursors.slice(1 + path.length)).toEqual(path)
+  })
+  it.each([false, true])('reaches page three after two null likes pages (retry: %s)', async (verify) => {
+    let blocked = verify
+    const { service, store, cursors } = serviceFixture(async (cursor) => {
+      if (blocked) throw new AppError('INVALID_RESPONSE', 'blocked')
+      if (cursor === '30')
+        return { status_code: 0, aweme_list: [{ aweme_id: '2' }], has_more: 0, max_cursor: '0' }
+      return { status_code: 0, aweme_list: null, has_more: 1, max_cursor: cursor === '0' ? '35' : '30' }
+    })
+    await service.start('a', 'full')
+    await expect.poll(() => service.running).toBe(false)
+    if (verify) {
+      const paused = store.call('collection', { accountId: 'a' })!
+      expect(paused).toMatchObject({ status: 'paused', cursor: '0', pages: 0 })
+      expect(cursors).toEqual(['0', '0', '0'])
+      blocked = false
+      await service.control('a', paused.id, 'resume')
+      await expect.poll(() => service.running).toBe(false)
+    }
+    expect(cursors.slice(verify ? 3 : 0)).toEqual(['0', '0', '0', '35', '35', '35', '30', '30'])
+    expect(store.call('collection', { accountId: 'a' })).toMatchObject({
+      status: 'completed',
+      pages: 1,
+      added: 1,
+      tailCursor: '30'
+    })
   })
   it('crosses two stable empty pages, holds the anchor while probing, and saves the actual end cursor', async () => {
     const { service, store, cursors } = serviceFixture(async (cursor) => {
-      if (cursor !== '0') expect(store.call('checkpoint', { accountId: 'a' })?.cursor).toBe('10')
+      if (cursor !== '0') expect(store.call('checkpoint', { accountId: 'a' })?.cursor).toBe('40')
       return cursor === '0'
-        ? { aweme_list: [{ aweme_id: '1' }], has_more: 1, max_cursor: '10' }
-        : cursor === '10'
-          ? { aweme_list: [], has_more: 1, max_cursor: '20' }
-          : cursor === '20'
+        ? { aweme_list: [{ aweme_id: '1' }], has_more: 1, max_cursor: '40' }
+        : cursor === '40'
+          ? { aweme_list: [], has_more: 1, max_cursor: '35' }
+          : cursor === '35'
             ? { aweme_list: [], has_more: 1, max_cursor: '30' }
             : { aweme_list: [{ aweme_id: '2' }], has_more: 0, max_cursor: '0' }
     })
     await service.start('a', 'update')
     await expect.poll(() => service.running).toBe(false)
-    expect(cursors).toEqual(['0', '10', '10', '20', '20', '30', '30'])
+    expect(cursors).toEqual(['0', '40', '40', '35', '35', '30', '30'])
     expect(store.call('collection', { accountId: 'a' })).toMatchObject({
       status: 'completed',
       added: 2,
@@ -561,15 +758,30 @@ describe('request scheduling and task control', () => {
     const { service, store, cursors } = serviceFixture(async (cursor) => ({
       aweme_list: cursor === '0' ? [{ aweme_id: '1' }] : [],
       has_more: 1,
-      max_cursor: cursor === '0' ? '10' : cursor === '10' ? '20' : '10'
+      max_cursor: cursor === '0' ? '40' : cursor === '40' ? '20' : '40'
     }))
     await service.start('a', 'update')
     await expect.poll(() => service.running).toBe(false)
-    expect(cursors).toEqual(['0', '10', '10', '20', '10', '10', '20', '10', '10', '20'])
+    expect(cursors).toEqual(['0', '40', '40', '20', '40', '40', '20', '40', '40', '20'])
     expect(store.call('collection', { accountId: 'a' })).toMatchObject({
       status: 'paused',
-      cursor: '10',
+      cursor: '40',
       errorCode: 'NO_AVAILABLE_ITEMS'
+    })
+  })
+  it('stops when an empty likes page points to a newer cursor', async () => {
+    const { service, store, cursors } = serviceFixture(async (cursor) => ({
+      aweme_list: cursor === '0' ? [{ aweme_id: '1' }] : [],
+      has_more: 1,
+      max_cursor: cursor === '0' ? '90071992547409935' : '90071992547409936'
+    }))
+    await service.start('a', 'update')
+    await expect.poll(() => service.running).toBe(false)
+    expect(cursors).toEqual(['0', '90071992547409935'])
+    expect(store.call('collection', { accountId: 'a' })).toMatchObject({
+      status: 'paused',
+      cursor: '90071992547409935',
+      errorCode: 'CURSOR_STALLED'
     })
   })
   it('does not accept a temporary empty end marker when the same cursor subsequently returns works', async () => {

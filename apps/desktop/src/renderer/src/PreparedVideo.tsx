@@ -2,7 +2,6 @@ import { useLayoutEffect, useRef, type RefObject, type VideoHTMLAttributes } fro
 
 const events = {
   click: 'onClick',
-  dblclick: 'onDoubleClick',
   loadedmetadata: 'onLoadedMetadata',
   loadeddata: 'onLoadedData',
   seeked: 'onSeeked',
@@ -29,8 +28,8 @@ export function PreparedVideo({ element, videoRef, volume, speed, ...props }: Pr
   const latest = useRef(props)
   latest.current = props
   useLayoutEffect(() => {
-    // Development StrictMode replays setup after disposal. Restore only a cleared
-    // source; a live prepared element must retain its original buffered resource.
+    // Assign src only after commit. React can abandon a detached autoPlay node
+    // without running cleanup. Do not restart a buffered warmup or reassign its src.
     const node = element ?? videoRef.current
     if (node && !node.getAttribute('src') && latest.current.src) {
       node.src = latest.current.src
@@ -85,7 +84,7 @@ export function PreparedVideo({ element, videoRef, volume, speed, ...props }: Pr
   }, [element, props.autoPlay, props.loop, volume, speed])
   return (
     <div className={`video-surface${element ? ' prepared-video' : ''}`} ref={host}>
-      {!element && <video {...props} ref={videoRef} />}
+      {!element && <video {...props} src={undefined} ref={videoRef} />}
     </div>
   )
 }

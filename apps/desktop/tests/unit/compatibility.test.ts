@@ -1,3 +1,4 @@
+import { historicalBackup } from '../helpers/storage-fixtures'
 import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -220,7 +221,7 @@ it('allows the legacy deletion order to cascade all new states without touching 
 it('reopens v7 data without rewriting or creating historical backups', () => {
   const { store, file, root } = setup()
   save(store, folder(store), [work('1')], false, '0', true)
-  store.call('backup', { reason: 'manual' })
+  historicalBackup(store)
   store.call('close', undefined)
   const backups = join(root, 'backups')
   const before = readdirSync(backups).map((name) => ({ name, bytes: readFileSync(join(backups, name)) }))

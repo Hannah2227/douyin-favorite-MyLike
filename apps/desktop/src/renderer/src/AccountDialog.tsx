@@ -1,3 +1,4 @@
+import { ActionLabel } from './ActionLabel'
 import type { Dispatch, SetStateAction } from 'react'
 
 import { Heart, Plus, X } from 'lucide-react'
@@ -52,7 +53,7 @@ export function AccountDialog({ busy, name, setName, setAdding, setNotice, perfo
         </label>
         <button className="primary" disabled={busy || !name.trim()} type="submit">
           <Plus size={16} />
-          创建账号
+          <ActionLabel>创建账号</ActionLabel>
         </button>
       </form>
     </div>

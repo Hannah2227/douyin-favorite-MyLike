@@ -113,7 +113,7 @@ void (async () => {
   const account = await invoke('createAccount', { name: 'Controlled benchmark' }),
     accountId = account.id
   await fixture(accountId)
-  await invoke('collectPage', { accountId, continue: false })
+  await invoke('probe', { accountId })
   const db = new DatabaseSync(path.join(app.getPath('userData'), 'mylike.sqlite'))
   try {
     db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE')
@@ -140,11 +140,11 @@ void (async () => {
   report('library50k', {
     cards: await ui.webContents.executeJavaScript('document.querySelectorAll(".work-card").length')
   })
-  await invoke('collectionStart', { accountId, mode: 'full' })
+  await invoke('collectionStart', { accountId, mode: 'like-order' })
   await until(async () => (await invoke('snapshot')).collection?.pages >= 4)
   report('controlledCollecting')
   await until(async () => (await invoke('snapshot')).collection?.status === 'completed', 90000)
-  await invoke('releaseEngine')
+  await invoke('switchAccount', { accountId: (await invoke('snapshot')).activeAccountId })
   await pause(3000)
   await ui.webContents.executeJavaScript('document.querySelector(".work-card").click()', true)
   await until(() =>
@@ -189,7 +189,7 @@ void (async () => {
   if (advances < 2) throw Error('Playback did not advance')
   await ui.webContents.executeJavaScript('document.querySelector("button[aria-label=返回内容库]").click()')
   await until(() => ui.webContents.executeJavaScript('!document.querySelector("video,audio")'))
-  await invoke('releaseEngine')
+  await invoke('switchAccount', { accountId: (await invoke('snapshot')).activeAccountId })
   await pause(10000)
   report('afterPlaybackRelease')
   const anonymous = await invoke('createAccount', { name: 'Anonymous readonly benchmark' })
@@ -204,7 +204,7 @@ void (async () => {
   report('anonymousPlatformEngine', {
     serviceWorkers: Object.keys(part.serviceWorkers.getAllRunning()).length
   })
-  await invoke('releaseEngine')
+  await invoke('switchAccount', { accountId: (await invoke('snapshot')).activeAccountId })
   await pause(10000)
   report('anonymousReleased10s', { serviceWorkers: Object.keys(part.serviceWorkers.getAllRunning()).length })
   await pause(20000)

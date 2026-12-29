@@ -1,3 +1,4 @@
+import { integrity } from '../helpers/storage-fixtures'
 import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,7 +10,7 @@ import {
   playbackPreferencesSchema,
   appPreferencesSchema
 } from '../../src/shared/preferences'
-import { restoreWindowState } from '../../src/main/window-state'
+import { applyWindowBounds, rememberedBounds, restoreWindowState } from '../../src/main/window-state'
 
 const directories: string[] = [],
   stores: Store[] = []
@@ -144,7 +145,7 @@ it('persists application and playback preferences across restart without changin
     confirmLocalRemoval: false
   })
   expect(next.call('accounts', undefined)).toHaveLength(1)
-  expect(next.call('checkDatabase', {})).toMatchObject({ ok: true, issues: 0 })
+  expect(integrity(next)).toMatchObject({ ok: true, issues: 0 })
 })
 it('reports foreign-key corruption and refuses corrupt settings instead of reporting defaults', () => {
   const { store, file } = setup()
@@ -156,8 +157,28 @@ it('reports foreign-key corruption and refuses corrupt settings instead of repor
   db.close()
   const next = new Store(file)
   stores.push(next)
-  expect(next.call('checkDatabase', {})).toMatchObject({ ok: false, issues: 2 })
+  expect(integrity(next)).toMatchObject({ ok: false, issues: 2 })
   expect(() => next.call('appPreferences', {})).toThrow(/原设置已保留/)
+})
+it('does not feed fractional DPI rounding back into unchanged dimensions', () => {
+  let bounds = { x: 0, y: 0, width: 900, height: 600 }
+  const win = {
+    getNormalBounds: () => ({ ...bounds }),
+    setBounds: (next: Partial<typeof bounds>) => {
+      bounds = { ...bounds, ...next }
+      bounds.width += 2
+      bounds.height += 3
+    }
+  }
+  const target = { x: 231, y: 69, width: 740, height: 450 }
+  applyWindowBounds(win, target)
+  expect(bounds).toEqual({ ...target, height: 453 })
+  expect(rememberedBounds(win)).toEqual(target)
+  bounds.width = 815
+  expect(rememberedBounds(win)).toEqual({ ...target, width: 815 })
+  const small = { ...target, width: 240, height: 180 }
+  applyWindowBounds(win, small, true)
+  expect(rememberedBounds(win)).toEqual(small)
 })
 it('keeps remembered windows reachable after monitor removal and rejects non-finite coordinates', () => {
   const area = [{ x: 0, y: 0, width: 1920, height: 1040 }]
@@ -165,8 +186,11 @@ it('keeps remembered windows reachable after monitor removal and rejects non-fin
     { x: 0, y: 0, width: 1920, height: 1040, maximized: true }
   )
   expect(restoreWindowState({ x: 20, y: 20, width: 100, height: 100, maximized: false }, area)).toMatchObject(
-    { width: 920, height: 640 }
+    { width: 640, height: 450 }
   )
+  expect(
+    restoreWindowState({ x: 20, y: 20, width: 100, height: 100, maximized: false }, area, true)
+  ).toMatchObject({ width: 240, height: 180 })
   expect(restoreWindowState({ x: NaN, y: 0, width: 1200, height: 800, maximized: false }, area)).toBeNull()
   expect(
     restoreWindowState({ x: 60, y: 50, width: 1100, height: 780, maximized: false }, [

@@ -8,6 +8,63 @@ export function usePlayerPresentation(playback: Playback) {
   latest.current = playback
   const [leaving, setLeaving] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
+  const [small, setSmall] = useState({ active: false, pinned: false })
+  useEffect(() => window.mylike.onSmallChanged(setSmall), [])
+  useEffect(() => {
+    if (small.active && !playback.view) void window.mylike.smallWindow('leave')
+  }, [small.active, !!playback.view])
+  const extendControls = useRef<(() => void) | null>(null)
+  // Keep the idle timer on the shell so a new track cannot wake the controls.
+  useEffect(() => {
+    const shell = frame.current
+    if (!small.active || !shell) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let x: number | undefined, y: number | undefined
+    const hide = () => {
+      clearTimeout(timer)
+      if (!shell.hasAttribute('data-controls')) return
+      shell.removeAttribute('data-controls')
+      void window.mylike.smallWindow('hideControls')
+    }
+    const restartTimer = () => {
+      if (!shell.hasAttribute('data-controls')) return
+      clearTimeout(timer)
+      timer = setTimeout(hide, 2000)
+    }
+    extendControls.current = restartTimer
+    const wake = (event: PointerEvent) => {
+      if (event.type === 'pointermove' && event.screenX === x && event.screenY === y) return
+      x = event.screenX
+      y = event.screenY
+      // Only the bottom edge reveals the controls. Clicks can prolong an open bar.
+      if (event.clientY < window.innerHeight - 72) {
+        if (event.target instanceof Element && event.target.closest('.gallery-arrow')) restartTimer()
+        return
+      }
+      if (!shell.hasAttribute('data-controls')) {
+        if (event.type !== 'pointermove' || event.buttons) return
+        shell.setAttribute('data-controls', '')
+        void window.mylike.smallWindow('showControls')
+      }
+      restartTimer()
+    }
+    shell.addEventListener('pointermove', wake)
+    shell.addEventListener('pointerdown', wake)
+    shell.addEventListener('pointerup', wake)
+    shell.addEventListener('pointerleave', hide)
+    return () => {
+      extendControls.current = null
+      shell.removeEventListener('pointermove', wake)
+      shell.removeEventListener('pointerdown', wake)
+      shell.removeEventListener('pointerup', wake)
+      shell.removeEventListener('pointerleave', hide)
+      hide()
+    }
+  }, [small.active])
+  const changeSmall = async () => {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    await window.mylike.smallWindow(small.active ? 'leave' : 'enter')
+  }
   const [clean, setClean] = useState(false)
   const pending = useRef<Promise<void> | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
@@ -53,6 +110,9 @@ export function usePlayerPresentation(playback: Playback) {
     return request
   }
   return {
+    small,
+    changeSmall,
+    onManualSlide: () => extendControls.current?.(),
     frame,
     leaving,
     fullscreen,

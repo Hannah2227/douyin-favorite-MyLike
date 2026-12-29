@@ -38,9 +38,14 @@
   scrollbar-gutter: stable;
 }
 .comment-list {
+  position: relative;
   padding: 0;
   margin: 0;
   list-style: none;
+}
+.comment-list > li {
+  position: absolute;
+  inset: 0 0 auto;
 }
 .comment-item {
   display: flex;
@@ -86,6 +91,7 @@
   margin: 6px 0;
 }
 .comment-attachment {
+  display: block;
   max-width: 100%;
   width: 104px;
   height: 88px;
@@ -123,7 +129,7 @@
   font-size: 12px;
 }
 .comment-thread {
-  margin: 5px 0 0;
+  margin-left: 49px;
   border-left: 1px solid var(--line);
 }
 .comment-thread .comment-item {

@@ -1,19 +1,27 @@
+import { useWindowZoom } from './useWindowZoom'
+import { AnimatedCheck } from './AnimatedCheck'
 import { CollectionActions } from './CollectionActions'
 import { FavoritesPanel, useFavoriteFolders } from './FavoritesPanel'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { X } from 'lucide-react'
-import type { LocalTransfer, PlaybackScope, QueueCreate, Snapshot, Work } from '../../shared/contracts'
-import { MAX_BATCH_SIZE } from '../../shared/contracts'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
+import { CalendarDays, HeartOff, StarOff, X } from 'lucide-react'
+import type {
+  BatchSelection,
+  LocalTransfer,
+  PlaybackScope,
+  QueueCreate,
+  ResumePoint,
+  Snapshot,
+  Work
+} from '../../shared/contracts'
+import { MAX_BATCH_SIZE } from '../../shared/library-schema'
+import './player.css'
 import { LocalLibraryDialog } from './LocalLibraryDialog'
 import { LocalFolderFilter } from './LocalFolderFilter'
-import { Player } from './Player'
 
 import { call, type Tab } from './api'
 import { Sidebar } from './Sidebar'
 import { LibraryView } from './LibraryView'
 import { SearchField } from './SearchField'
-import { ConnectionPanel } from './ConnectionPanel'
-import { SettingsPanel } from './SettingsPanel'
 import { AccountDialog } from './AccountDialog'
 import { ConfirmDialog } from './ConfirmDialog'
 import { ShuffleDialog } from './ShuffleDialog'
@@ -21,9 +29,17 @@ import { useLibrary } from './useLibrary'
 import { usePlayback } from './usePlayback'
 import { usePlayerPresentation } from './usePlayerPresentation'
 import { usePlaybackPreferences } from './usePlaybackPreferences'
-import { Dashboard } from './Dashboard'
 import { useOverview } from './useOverview'
-import { HelpPage } from './HelpPage'
+
+const Player = lazy(() => import('./Player').then((module) => ({ default: module.Player })))
+const SettingsPanel = lazy(() =>
+  import('./SettingsPanel').then((module) => ({ default: module.SettingsPanel }))
+)
+const HelpPage = lazy(() => import('./HelpPage').then((module) => ({ default: module.HelpPage })))
+const ConnectionPanel = lazy(() =>
+  import('./ConnectionPanel').then((module) => ({ default: module.ConnectionPanel }))
+)
+const Dashboard = lazy(() => import('./Dashboard').then((module) => ({ default: module.Dashboard })))
 
 type UnlikeTarget = {
   accountId: string
@@ -32,6 +48,11 @@ type UnlikeTarget = {
   mode: 'single' | 'batch'
   selectedCount?: number
   playback?: Omit<PlaybackScope, 'accountId'>
+}
+function confirmationKey(target: UnlikeTarget) {
+  if (target.mode === 'batch')
+    return target.source === 'likes' ? 'confirmBatchUnlike' : 'confirmBatchUnfavorite'
+  return target.source === 'likes' ? 'confirmUnlike' : 'confirmUnfavorite'
 }
 type ShuffleTarget = Pick<QueueCreate, 'accountId' | 'source'> & { tab: 'library' | 'favorites' | 'local' }
 
@@ -47,16 +68,19 @@ export function App() {
   const [name, setName] = useState('')
   const [localTarget, setLocalTarget] = useState<{
     accountId: string
-    ids: string[]
+    workIds: string[]
+    selection?: BatchSelection
     transfer?: Pick<LocalTransfer, 'mode' | 'fromFolderId'>
   } | null>(null)
   const [localRemoveTarget, setLocalRemoveTarget] = useState<{
     accountId: string
-    ids: string[]
+    workIds: string[]
+    selection?: BatchSelection
     folderId?: string | null
   } | null>(null)
   const [unlikeTarget, setUnlikeTarget] = useState<UnlikeTarget | null>(null)
   const [playerUnlike, setPlayerUnlike] = useState<{ taskId: string; target: UnlikeTarget } | null>(null)
+  const [skipLocal, setSkipLocal] = useState(false)
   const [skipUnlikeConfirmation, setSkipUnlikeConfirmation] = useState(false)
   const [shuffleTarget, setShuffleTarget] = useState<ShuffleTarget | null>(null)
   const snapshotSequence = useRef(0)
@@ -66,10 +90,18 @@ export function App() {
   const account = snapshot?.accounts.find((a) => a.id === accountId)
   const playback = usePlayback(accountId, setError, () => void refresh().catch((e) => setError(e.message)))
   const presentation = usePlayerPresentation(playback)
+  useWindowZoom(snapshot?.appPreferences.zoom ?? 1, presentation.small.active, setError)
+  const collecting =
+    snapshot?.collection?.status === 'running' ||
+    !!snapshot?.collectionActivity ||
+    snapshot?.favorites?.status === 'running' ||
+    snapshot?.favoritesUpdate?.status === 'running' ||
+    !!snapshot?.favoritesActivity
   const overview = useOverview(
     accountId,
     revision,
-    tab === 'dashboard' && (!playback.view || presentation.leaving)
+    tab === 'dashboard' && (!playback.view || presentation.leaving),
+    collecting
   )
   const preferences = usePlaybackPreferences(snapshot?.playbackPreferences, setError)
   const libraryMode = snapshot?.appPreferences.libraryMode ?? 'paged'
@@ -87,12 +119,14 @@ export function App() {
     'favorites'
   )
   const favoriteFolders = useFavoriteFolders(tab === 'favorites' ? accountId : null, revision)
+  const localRevision = revision + (snapshot?.watchedRevision ?? 0)
   const localLibrary = useLibrary(
     accountId,
     (!playback.view || presentation.leaving) && tab === 'local',
-    revision,
+    localRevision,
     libraryMode,
-    'local'
+    'local',
+    snapshot?.watchedFolderId
   )
   const library = tab === 'favorites' ? favoritesLibrary : tab === 'local' ? localLibrary : likesLibrary
   const libraryTab = tab === 'library' || tab === 'favorites' || tab === 'local'
@@ -112,18 +146,16 @@ export function App() {
     void perform('向下采集', () =>
       call(window.mylike.invoke('collectionAction', { accountId, source: 'favorites', action: 'down' }))
     )
-  const collecting =
-    snapshot?.collection?.status === 'running' ||
-    !!snapshot?.collectionActivity ||
-    snapshot?.favorites?.status === 'running' ||
-    snapshot?.favoritesUpdate?.status === 'running' ||
-    !!snapshot?.favoritesActivity
   const unliking = snapshot?.unlike?.status === 'running'
   const busy = !!operation || !!snapshot?.busy || collecting || unliking
   const refresh = useCallback(async () => {
     const seq = ++snapshotSequence.current
     const next = await call(window.mylike.invoke('snapshot', {}))
     if (seq === snapshotSequence.current) {
+      if (!startupApplied.current) {
+        startupApplied.current = true
+        setTab(next.appPreferences.startupPage)
+      }
       setSnapshot(next)
       const key = `${next.activeAccountId}:${next.libraryRevision}`
       if (dataKey.current !== key) {
@@ -149,10 +181,6 @@ export function App() {
   }, [snapshot?.theme])
   useEffect(() => {
     document.documentElement.dataset.motion = snapshot?.appPreferences.motion ?? 'system'
-    if (snapshot && !startupApplied.current) {
-      startupApplied.current = true
-      setTab(snapshot.appPreferences.startupPage)
-    }
   }, [snapshot?.appPreferences])
   useEffect(() => {
     void call(
@@ -180,26 +208,40 @@ export function App() {
       setOperation('')
     }
   }
+  const submitUnlike = async (target: UnlikeTarget, remember = false) => {
+    const task = await call(
+      window.mylike.invoke('unlikeStart', {
+        accountId: target.accountId,
+        workIds: target.ids,
+        source: target.source,
+        mode: target.mode,
+        playback: target.playback
+      })
+    )
+    if (target.playback) {
+      playback.updateViewer(target.accountId, target.ids[0]!, {})
+      setPlayerUnlike({ taskId: task.id, target })
+    }
+    library.selection.clear()
+    setUnlikeTarget(null)
+    if (!playback.view) setTab('tasks')
+    if (remember) {
+      preferences.update({ [confirmationKey(target)]: false })
+      await preferences.flush()
+    }
+  }
   const startUnlike = (target: UnlikeTarget, remember = false) =>
-    void perform(target.source === 'favorites' ? '启动取消收藏任务' : '启动取消点赞任务', async () => {
-      const task = await call(
-        window.mylike.invoke('unlikeStart', {
-          accountId: target.accountId,
-          workIds: target.ids,
-          source: target.source,
-          mode: target.mode,
-          playback: target.playback
-        })
-      )
-      if (target.playback) {
-        playback.updateViewer(target.accountId, target.ids[0]!, {})
-        setPlayerUnlike({ taskId: task.id, target })
-      }
+    void perform(target.source === 'favorites' ? '启动取消收藏任务' : '启动取消点赞任务', () =>
+      submitUnlike(target, remember)
+    )
+  const removeLocal = (target: NonNullable<typeof localRemoveTarget>, remember = false) =>
+    void perform('移除本地库作品', async () => {
+      const { removed } = await call(window.mylike.invoke('localRemove', target))
       library.selection.clear()
-      setUnlikeTarget(null)
-      if (!playback.view) setTab('tasks')
+      setLocalRemoveTarget(null)
+      setNotice('已移除 ' + removed + ' 条作品。')
       if (remember) {
-        preferences.update({ confirmUnlike: false })
+        preferences.update({ confirmBatchLocalRemoval: false })
         await preferences.flush()
       }
     })
@@ -236,32 +278,61 @@ export function App() {
   const playWork = (work: Work) => {
     presentation.rememberFocus()
     void perform('准备播放队列', () =>
-      playback.start({ type: 'filter', filter: library.filter }, 'sequence', { startWorkId: work.id })
+      playback.start({ type: 'filter', filter: library.filter }, 'sequence', {
+        startWorkId: work.id,
+        startIndex: library.indexOf(work.id)
+      })
     )
   }
   const openShuffle = () => {
     if (!accountId || (tab !== 'library' && tab !== 'favorites' && tab !== 'local')) return
     presentation.rememberFocus()
+    const { selection, workIds } = library.selection.targets()
+    const source = tab === 'favorites' ? 'favorites' : tab === 'local' ? 'local' : 'likes'
     setShuffleTarget({
       accountId,
       tab,
       source: library.selection.ids.size
-        ? {
-            type: 'ids',
-            ids: [...library.selection.ids],
-            sort: library.sort,
-            source: tab === 'favorites' ? 'favorites' : tab === 'local' ? 'local' : 'likes'
-          }
+        ? selection
+          ? { type: 'selection', source, selection }
+          : { type: 'ids', source, ids: workIds, sort: library.sort }
         : { type: 'filter', filter: library.filter }
     })
   }
   useEffect(() => {
     setShuffleTarget((target) => (target?.accountId === accountId && target.tab === tab ? target : null))
   }, [accountId, tab])
-  const resumePlayback = () => {
+  const resumePoints =
+    snapshot?.resumePoints[tab === 'local' ? 'local' : tab === 'favorites' ? 'favorites' : 'likes'] ?? []
+  const resumePlayback = (resumePoint: ResumePoint) => {
     presentation.rememberFocus()
-    if (snapshot?.playback) void perform('恢复播放', () => playback.resume(snapshot.playback!))
+    void perform('恢复播放', () => playback.resume(resumePoint))
   }
+  const favoriteControls =
+    tab === 'favorites' ? (
+      <FavoritesPanel
+        snapshot={snapshot}
+        compact
+        accountId={accountId}
+        task={snapshot?.favorites ?? null}
+        recovery={snapshot?.recovery}
+        accessChecks={snapshot?.accessChecks}
+        login={login}
+        updateTask={snapshot?.favoritesUpdate ?? null}
+        busy={
+          !!operation ||
+          !!snapshot?.busy ||
+          (collecting && snapshot?.favorites?.status !== 'running') ||
+          !!unliking
+        }
+        perform={perform}
+        start={startFavorites}
+        folders={favoriteFolders.folders}
+        error={favoriteFolders.error}
+        folderId={folderId}
+        setFolderId={setFolderId}
+      />
+    ) : null
   const heading = (
     <>
       <header className="page-header">
@@ -278,12 +349,34 @@ export function App() {
             }[tab]
           }
         </h1>
+        {tab === 'dashboard' && (
+          <time className="today">
+            <CalendarDays size={15} />
+            {new Date().toLocaleDateString('zh-CN', {
+              year: 'numeric',
+              month: 'long',
+              day: 'numeric',
+              weekday: 'long'
+            })}
+          </time>
+        )}
+        {tab === 'local' && accountId && (
+          <LocalFolderFilter
+            key={`folders-${accountId}`}
+            accountId={accountId}
+            revision={localRevision}
+            visible={!playback.view || presentation.leaving}
+            folderId={localLibrary.folderId}
+            select={localLibrary.setFolderId}
+          />
+        )}
+        {favoriteControls}
         {libraryTab && (tab !== 'local' || !!localLibrary.folderId) && (
           <SearchField
-            key={accountId}
+            key={`search-${accountId}`}
             className="search-field"
             label="搜索内容"
-            placeholder="搜索文案、作者或日期（如 */11/30）"
+            placeholder="搜索作品、作者或日期"
             clearLabel="清空搜索"
             value={library.search}
             submit={library.setSearch}
@@ -318,31 +411,6 @@ export function App() {
       )}
     </>
   )
-  const favoriteControls =
-    tab === 'favorites' ? (
-      <FavoritesPanel
-        snapshot={snapshot}
-        compact
-        accountId={accountId}
-        task={snapshot?.favorites ?? null}
-        recovery={snapshot?.recovery}
-        accessChecks={snapshot?.accessChecks}
-        login={login}
-        updateTask={snapshot?.favoritesUpdate ?? null}
-        busy={
-          !!operation ||
-          !!snapshot?.busy ||
-          (collecting && snapshot?.favorites?.status !== 'running') ||
-          !!unliking
-        }
-        perform={perform}
-        start={startFavorites}
-        folders={favoriteFolders.folders}
-        error={favoriteFolders.error}
-        folderId={folderId}
-        setFolderId={setFolderId}
-      />
-    ) : null
   return (
     <div
       className={`app-shell${playback.view && !presentation.leaving ? ' player-mode sidebar-collapsed' : ''}`}
@@ -368,37 +436,25 @@ export function App() {
           <span className="window-drag-space" />
         </div>
         {!libraryTab && heading}
-        {tab === 'dashboard' && (
-          <Dashboard
-            key={accountId}
-            account={account}
-            overview={overview}
-            add={() => setAdding(true)}
-            openLikes={(target) => {
-              likesLibrary.applyDashboardFilter(target)
-              setTab('library')
-            }}
-          />
-        )}
-        {tab === 'faq' && <HelpPage />}
+        <Suspense fallback={null}>
+          {tab === 'dashboard' && (
+            <Dashboard
+              key={accountId}
+              account={account}
+              overview={overview}
+              add={() => setAdding(true)}
+              openLikes={(target) => {
+                likesLibrary.applyDashboardFilter(target)
+                setTab('library')
+              }}
+            />
+          )}
+          {tab === 'faq' && <HelpPage />}
+        </Suspense>
         {libraryTab && (
           <LibraryView
             key={tab}
-            header={
-              <>
-                {heading}
-                {tab === 'local' && accountId && (
-                  <LocalFolderFilter
-                    key={accountId}
-                    accountId={accountId}
-                    revision={revision}
-                    folderId={localLibrary.folderId}
-                    select={localLibrary.setFolderId}
-                  />
-                )}
-                {favoriteControls}
-              </>
-            }
+            header={heading}
             rebuildLikedOrder={
               accountId && tab === 'library'
                 ? () =>
@@ -439,22 +495,15 @@ export function App() {
             }}
             play={playWork}
             shuffle={openShuffle}
-            resume={
-              snapshot?.playback &&
-              !snapshot.playback.completed &&
-              (tab === 'local') === (snapshot.playback.source === 'local')
-                ? snapshot.playback
-                : null
-            }
+            resume={resumePoints}
             continuePlayback={resumePlayback}
-            dismissPlayback={() =>
-              snapshot?.playback &&
+            dismissPlayback={(resumePoint) =>
               void perform('结束上次播放', () =>
                 call(
                   window.mylike.invoke('queueDismiss', {
-                    accountId: snapshot.playback!.accountId,
-                    queueId: snapshot.playback!.queueId,
-                    revision: snapshot.playback!.revision
+                    accountId: resumePoint.accountId,
+                    queueId: resumePoint.queueId,
+                    revision: resumePoint.revision
                   })
                 )
               )
@@ -465,7 +514,7 @@ export function App() {
             invertSelection={() => void perform('反选筛选结果', library.selection.invert)}
             addToLocal={
               tab !== 'local' && accountId
-                ? () => setLocalTarget({ accountId, ids: [...library.selection.ids] })
+                ? () => setLocalTarget({ accountId, ...library.selection.targets() })
                 : undefined
             }
             transferLocal={
@@ -473,7 +522,7 @@ export function App() {
                 ? (mode) =>
                     setLocalTarget({
                       accountId,
-                      ids: [...library.selection.ids],
+                      ...library.selection.targets(),
                       transfer: { mode, fromFolderId: localFolderId }
                     })
                 : undefined
@@ -485,13 +534,15 @@ export function App() {
                     void perform('准备取消任务', async () => {
                       const ids = await library.selection.firstForRemote()
                       if (!ids.length) throw new Error('所选作品已变化，请重新选择。')
-                      setUnlikeTarget({
+                      const target: UnlikeTarget = {
                         accountId,
                         ids,
                         selectedCount: library.selection.ids.size,
                         mode: 'batch',
                         source: tab === 'favorites' ? 'favorites' : 'likes'
-                      })
+                      }
+                      if (preferences.value[confirmationKey(target)]) setUnlikeTarget(target)
+                      else await submitUnlike(target)
                     })
                   }
                 : undefined
@@ -500,38 +551,44 @@ export function App() {
               tab === 'local' && accountId
                 ? () => {
                     setError('')
-                    setLocalRemoveTarget({
+                    const target = {
                       accountId,
-                      ids: [...library.selection.ids],
+                      ...library.selection.targets(),
                       folderId: library.folderId
-                    })
+                    }
+                    setSkipLocal(false)
+                    if (preferences.value.confirmBatchLocalRemoval) setLocalRemoveTarget(target)
+                    else removeLocal(target)
                   }
                 : undefined
             }
           />
         )}
-        {tab === 'tasks' && (
-          <ConnectionPanel
-            operationBusy={!!operation}
-            snapshot={snapshot}
-            accountId={accountId}
-            busy={busy}
-            login={login}
-            probe={probe}
-            perform={perform}
-          />
-        )}
-        {tab === 'settings' && (
-          <SettingsPanel
-            snapshot={snapshot}
-            perform={perform}
-            preferences={preferences.value}
-            updatePreferences={preferences.update}
-            account={account}
-            busy={!!operation}
-            notice={setNotice}
-          />
-        )}
+        <Suspense fallback={null}>
+          {tab === 'tasks' && (
+            <ConnectionPanel
+              operationBusy={!!operation}
+              snapshot={snapshot}
+              accountId={accountId}
+              busy={busy}
+              login={login}
+              probe={probe}
+              perform={perform}
+            />
+          )}
+          {tab === 'settings' && (
+            <SettingsPanel
+              snapshot={snapshot}
+              perform={perform}
+              preferences={preferences.value}
+              updatePreferences={preferences.update}
+              account={account}
+              busy={!!operation}
+              cacheBusy={busy || !!snapshot?.authentication}
+              notice={setNotice}
+            />
+          )}
+        </Suspense>
       </main>
       <div
         ref={presentation.frame}
@@ -540,51 +597,56 @@ export function App() {
         aria-hidden={!playback.view || presentation.leaving}
       >
         {playback.view && (
-          <Player
-            key={playback.key}
-            playback={playback}
-            fullscreenRoot={presentation.frame}
-            fullscreenActive={presentation.fullscreen}
-            clean={presentation.clean}
-            setClean={presentation.setClean}
-            exit={back}
-            preferences={preferences.value}
-            updatePreferences={preferences.update}
-            operationError={error}
-            clearError={() => setError('')}
-            login={login}
-            unlikeBusy={!!operation || unliking}
-            libraryRevision={snapshot?.libraryRevision ?? 0}
-            like={() => {
-              if (!playback.view) return
-              const { accountId, queueId, revision, work } = playback.view.queue
-              void perform('点赞作品', async () => {
-                const result = await call(
-                  window.mylike.invoke('likeCurrent', { accountId, queueId, revision, workId: work.id })
-                )
-                playback.updateViewer(accountId, work.id, result)
-              })
-            }}
-            unlike={(source) => {
-              setError('')
-              if (!playback.view) return
-              const { accountId, queueId, revision, work } = playback.view.queue
-              const target: UnlikeTarget = {
-                accountId,
-                ids: [work.id],
-                source,
-                mode: 'single',
-                playback: { queueId, revision }
-              }
-              if (target.source === 'likes' && !preferences.value.confirmUnlike) startUnlike(target)
-              else {
-                setSkipUnlikeConfirmation(false)
-                setUnlikeTarget(target)
-              }
-            }}
-            queueOpen={queueOpen}
-            setQueueOpen={setQueueOpen}
-          />
+          <Suspense fallback={null}>
+            <Player
+              key={playback.key}
+              playback={playback}
+              small={presentation.small}
+              changeSmall={presentation.changeSmall}
+              onManualSlide={presentation.onManualSlide}
+              fullscreenRoot={presentation.frame}
+              fullscreenActive={presentation.fullscreen}
+              clean={presentation.clean}
+              setClean={presentation.setClean}
+              exit={back}
+              preferences={preferences.value}
+              updatePreferences={preferences.update}
+              operationError={error}
+              clearError={() => setError('')}
+              login={login}
+              unlikeBusy={!!operation || unliking}
+              libraryRevision={snapshot?.libraryRevision ?? 0}
+              like={() => {
+                if (!playback.view) return
+                const { accountId, queueId, revision, work } = playback.view.queue
+                void perform('点赞作品', async () => {
+                  const result = await call(
+                    window.mylike.invoke('likeCurrent', { accountId, queueId, revision, workId: work.id })
+                  )
+                  playback.updateViewer(accountId, work.id, result)
+                })
+              }}
+              unlike={(source) => {
+                setError('')
+                if (!playback.view) return
+                const { accountId, queueId, revision, work } = playback.view.queue
+                const target: UnlikeTarget = {
+                  accountId,
+                  ids: [work.id],
+                  source,
+                  mode: 'single',
+                  playback: { queueId, revision }
+                }
+                if (!preferences.value[confirmationKey(target)]) startUnlike(target)
+                else {
+                  setSkipUnlikeConfirmation(false)
+                  setUnlikeTarget(target)
+                }
+              }}
+              queueOpen={queueOpen}
+              setQueueOpen={setQueueOpen}
+            />
+          </Suspense>
         )}
       </div>
       {shuffleTarget && shuffleTarget.accountId === accountId && shuffleTarget.tab === tab && (
@@ -592,10 +654,17 @@ export function App() {
           accountId={shuffleTarget.accountId}
           source={shuffleTarget.source}
           close={() => setShuffleTarget(null)}
-          start={(monthRange) => {
+          initiallyExcluded={snapshot?.excludeWatched ?? false}
+          tracking={snapshot?.watchedTitle ?? null}
+          queues={resumePoints.filter((p) => p.mode === 'shuffle')}
+          resume={(point) => {
+            setShuffleTarget(null)
+            resumePlayback(point)
+          }}
+          start={(monthRange, excludeWatched, replace) => {
             setShuffleTarget(null)
             void perform('准备播放队列', () =>
-              playback.start(shuffleTarget.source, 'shuffle', { monthRange })
+              playback.start(shuffleTarget.source, 'shuffle', { monthRange, excludeWatched, replace })
             )
           }}
         />
@@ -616,21 +685,24 @@ export function App() {
           busy={!!operation}
           cancel={() => setUnlikeTarget(null)}
           confirmLabel={unlikeTarget.source === 'favorites' ? '确认取消抖音收藏' : '确认取消抖音点赞'}
-          confirm={() =>
-            startUnlike(
-              unlikeTarget,
-              unlikeTarget.mode === 'single' && unlikeTarget.source === 'likes' && skipUnlikeConfirmation
-            )
-          }
+          confirm={() => startUnlike(unlikeTarget, skipUnlikeConfirmation)}
         >
-          <p>
-            将以“{account?.name}”（抖音昵称：{account?.nickname || '尚未核验'}）取消 {unlikeTarget.ids.length}{' '}
-            条作品的抖音{unlikeTarget.source === 'favorites' ? '收藏' : '点赞'}。
+          <div className="remote-summary">
+            {unlikeTarget.source === 'favorites' ? <StarOff size={21} /> : <HeartOff size={21} />}
+            <div>
+              <strong>{account?.name}</strong>
+              <small>抖音昵称：{account?.nickname || '尚未核验'}</small>
+            </div>
+            <b>取消 {unlikeTarget.ids.length} 条作品</b>
+          </div>
+          <p className="remote-note">
+            {unlikeTarget.source === 'favorites'
+              ? '将同步取消抖音收藏。作品会从默认收藏及所有收藏夹中移除，喜欢列表保留。'
+              : '将同步取消抖音点赞。成功后，作品会从喜欢列表中移除。'}
           </p>
-          {unlikeTarget.source === 'favorites' && <p>取消后会从默认收藏及所有收藏夹中移除，喜欢列表保留。</p>}
-          <p>这会修改抖音账号。每条成功后会从当前列表移除。采集将先暂停，可在任务详情停止后续操作。</p>
+          <p className="remote-note">采集将先暂停。你可以在任务详情中停止后续操作。</p>
           {(unlikeTarget.selectedCount ?? 0) > MAX_BATCH_SIZE && (
-            <p role="note">
+            <p role="note" className="remote-limit">
               <strong className="cancel-limit-warning">
                 单轮最多只取消前{MAX_BATCH_SIZE}条，超出部分请稍后开启下轮
               </strong>
@@ -638,17 +710,15 @@ export function App() {
               共选 {unlikeTarget.selectedCount} 条，本轮处理 {unlikeTarget.ids.length} 条。
             </p>
           )}
-          {unlikeTarget.mode === 'single' && unlikeTarget.source === 'likes' && (
-            <label className="confirmation-option">
-              <input
-                type="checkbox"
-                checked={skipUnlikeConfirmation}
-                disabled={!!operation}
-                onChange={(event) => setSkipUnlikeConfirmation(event.target.checked)}
-              />
-              下次不再提示
-            </label>
-          )}
+
+          <label className="confirmation-option">
+            <AnimatedCheck
+              checked={skipUnlikeConfirmation}
+              disabled={!!operation}
+              onChange={(event) => setSkipUnlikeConfirmation(event.target.checked)}
+            />
+            下次不再提示
+          </label>
           {error && (
             <p className="task-error" role="alert">
               {error}
@@ -659,7 +729,8 @@ export function App() {
       {localTarget && localTarget.accountId === accountId && (
         <LocalLibraryDialog
           accountId={localTarget.accountId}
-          workIds={localTarget.ids}
+          workIds={localTarget.workIds}
+          selection={localTarget.selection}
           transfer={localTarget.transfer}
           close={() => setLocalTarget(null)}
           saved={(count, alreadyIncluded = 0) => {
@@ -681,20 +752,20 @@ export function App() {
           busy={!!operation}
           cancel={() => setLocalRemoveTarget(null)}
           confirmLabel="确认移除"
-          confirm={() =>
-            void perform('移除本地库作品', async () => {
-              const { ids, ...scope } = localRemoveTarget
-              const { removed } = await call(window.mylike.invoke('localRemove', { ...scope, workIds: ids }))
-              library.selection.clear()
-              setLocalRemoveTarget(null)
-              setNotice(`已移除 ${removed} 条作品。`)
-            })
-          }
+          confirm={() => removeLocal(localRemoveTarget, skipLocal)}
         >
           <p>
-            将移除 {localRemoveTarget.ids.length} 条作品。
+            将移除 {localRemoveTarget.selection?.count ?? localRemoveTarget.workIds.length} 条作品。
             {localRemoveTarget.folderId ? '只在此夹的作品会从本地库移除。' : '此操作仅在本地生效。'}
           </p>
+          <label className="confirmation-option">
+            <AnimatedCheck
+              checked={skipLocal}
+              disabled={!!operation}
+              onChange={(e) => setSkipLocal(e.target.checked)}
+            />
+            下次不再提示
+          </label>
           {error && (
             <p className="task-error" role="alert">
               {error}

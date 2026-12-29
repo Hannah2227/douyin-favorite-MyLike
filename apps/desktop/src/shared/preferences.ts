@@ -47,6 +47,10 @@ export const playbackPreferencesSchema = z
     wheelNavigation: z.boolean().default(true),
     pauseOnBlur: z.boolean().default(false),
     confirmUnlike: z.boolean().default(true),
+    confirmUnfavorite: z.boolean().default(true),
+    confirmBatchUnlike: z.boolean().default(true),
+    confirmBatchUnfavorite: z.boolean().default(true),
+    confirmBatchLocalRemoval: z.boolean().default(true),
     confirmLocalRemoval: z.boolean().default(true),
     seekStep: z.number().int().min(1).max(60).default(10),
     shortcuts: z.object(shortcutShape).prefault({})
@@ -111,7 +115,7 @@ export const themeOptions: { value: Theme; label: string }[] = [
 
 export const appPreferencesSchema = z.object({
   startupPage: z.enum(['library', 'dashboard', 'favorites', 'tasks']).default('library'),
-  zoom: z.union([z.literal(0.9), z.literal(1), z.literal(1.1), z.literal(1.25), z.literal(1.5)]).default(1),
+  zoom: z.number().min(0.7).max(1.5).default(1),
   rememberWindow: z.boolean().default(true),
   motion: z.enum(['system', 'reduce']).default('system'),
   libraryMode: z.enum(['paged', 'scroll']).default('paged')

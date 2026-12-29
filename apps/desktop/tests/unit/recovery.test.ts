@@ -9,6 +9,56 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+it('keeps the normal three-minute idle timeout after playback and protects verification', () => {
+  vi.useFakeTimers()
+  const engine = new DouyinEngine(
+    () => {},
+    () => null
+  )
+  const release = vi.spyOn(engine, 'release').mockImplementation(() => {})
+  let visible = true
+  Object.assign(engine, { window: { isVisible: () => visible, isDestroyed: () => false } })
+  engine.afterPlayback()
+  vi.advanceTimersByTime(180_000)
+  visible = false
+  Object.assign(engine, { interaction: 'verification' })
+  engine.afterPlayback()
+  vi.advanceTimersByTime(180_000)
+  Object.assign(engine, { interaction: null })
+  engine.afterPlayback()
+  vi.advanceTimersByTime(179_999)
+  expect(release).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(1)
+  expect(release).toHaveBeenCalledOnce()
+})
+
+it('checks cancellation after page readiness and before handing a write to the page', async () => {
+  vi.useFakeTimers()
+  const engine = new DouyinEngine(
+    () => {},
+    () => null
+  )
+  const executeJavaScript = vi.fn()
+  vi.spyOn(engine, 'ensure').mockResolvedValue({
+    webContents: { mainFrame: { executeJavaScript } }
+  } as unknown as Electron.BrowserWindow)
+  const state = vi.spyOn(engine, 'pageState').mockResolvedValue({ ready: true, captcha: false })
+  await expect(
+    engine.request(
+      'a',
+      'unlike',
+      { aweme_id: '1' },
+      {
+        beforeDispatch: () => {
+          expect(state).toHaveBeenCalledOnce()
+          throw new AppError('CANCELLED', 'fixture stop')
+        }
+      }
+    )
+  ).rejects.toMatchObject({ code: 'CANCELLED' })
+  expect(executeJavaScript).not.toHaveBeenCalled()
+})
+
 it('blocks early attempts per account and operation without extending the local waiting time', () => {
   let now = 1000
   const gate = new RecoveryGate(() => now)

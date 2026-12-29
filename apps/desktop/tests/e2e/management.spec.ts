@@ -1,6 +1,7 @@
 import { testTimeout } from '../helpers/test-timeout'
+import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdirSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -87,7 +88,8 @@ async function account(name = '受控账号') {
   expect(result.ok).toBe(true)
   const id = result.data.id as string
   await platform(id)
-  expect((await invoke('collectPage', { accountId: id, continue: false })).ok).toBe(true)
+  expect((await invoke('collectionStart', { accountId: id, mode: 'update' })).ok).toBe(true)
+  await expect.poll(async () => (await invoke('snapshot')).data.collection?.status).toBe('completed')
   await expect(page.locator('.list-caption')).toContainText('2 条内容')
   return id
 }
@@ -112,7 +114,19 @@ test('keeps the old transfer controls and IPC commands retired without changing 
   await page.getByRole('button', { name: '数据与存储', exact: true }).click()
   for (const name of ['导入元数据', '导出全部本地内容'])
     await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
-  for (const command of ['importLibrary', 'importCommit', 'importCancel', 'exportLibrary'])
+  for (const command of [
+    'collectPage',
+    'releaseEngine',
+    'favoritesProbe',
+    'checkDatabase',
+    'deleteLocal',
+    'backup',
+    'openDataFolder',
+    'importLibrary',
+    'importCommit',
+    'importCancel',
+    'exportLibrary'
+  ])
     expect(await invoke(command, { accountId })).toMatchObject({
       ok: false,
       error: { code: 'INVALID_COMMAND' }
@@ -184,6 +198,31 @@ test('exports the full mobile favorites library from a filtered folder', async (
   expect(content.items.map(({ id }: { id: string }) => id).sort()).toEqual(['1', '2'])
 })
 
+test('clears the shared cache without accounts and reports partial failures without skipping later sessions', async () => {
+  await app.evaluate(({ session }) => {
+    const ui = session.fromPartition('persist:mylike-ui')
+    const clear = ui.clearCache.bind(ui)
+    ;(globalThis as any).__uiClears = 0
+    ui.clearCache = async () => {
+      await clear()
+      ;(globalThis as any).__uiClears++
+    }
+  })
+  expect((await invoke('clearCache')).ok).toBe(true)
+  const a = (await invoke('createAccount', { name: 'A' })).data.id
+  const b = (await invoke('createAccount', { name: 'B' })).data.id
+  await app.evaluate(async ({ session }, a) => {
+    const first = session.fromPartition(`persist:mylike-${a}`)
+    await first.getCacheSize()
+    first.clearCache = async () => {
+      throw new Error('fixture cache busy')
+    }
+  }, a)
+  expect(await invoke('clearCache')).toMatchObject({ ok: false, error: { code: 'CACHE_CLEAR_FAILED' } })
+  expect(await app.evaluate(() => (globalThis as any).__uiClears)).toBe(2)
+  expect(existsSync(join(profile, 'Partitions', 'mylike-' + b))).toBe(false)
+})
+
 test('renames, clears cache without login loss, logs out only one session, and purges current data and backup records when deleting that account', async () => {
   const a = await account('账号 A'),
     b = await account('账号 B')
@@ -204,14 +243,47 @@ test('renames, clears cache without login loss, logs out only one session, and p
   await page.getByRole('textbox', { name: '本地账号名称' }).fill('新的本地名称')
   await page.getByRole('button', { name: '保存名称', exact: true }).click()
   await expect(page.getByLabel('当前账号')).toContainText('新的本地名称')
-  expect((await invoke('clearCache', { accountId: a })).ok).toBe(true)
+  await app.evaluate(
+    ({ session }, ids) => {
+      const cleared: string[] = []
+      ;(globalThis as any).__cleared = cleared
+      for (const id of ids) {
+        const target = session.fromPartition(`persist:mylike-${id}`)
+        const network = target.clearCache.bind(target)
+        const code = target.clearCodeCaches.bind(target)
+        target.clearCache = async () => {
+          await network()
+          cleared.push(id + ':network')
+        }
+        target.clearCodeCaches = async (options) => {
+          await code(options)
+          cleared.push(id + ':code')
+        }
+      }
+    },
+    [a, b, 'ui']
+  )
+  await page.getByRole('button', { name: '数据与存储', exact: true }).click()
+  await expect(page.locator('#settings-storage')).toContainText('清理所有账号')
+  await page.getByRole('button', { name: '清理缓存', exact: true }).click()
+  await expect(page.getByText('缓存已清理，重新浏览时会按需加载。')).toBeVisible()
+  expect(await app.evaluate(() => (globalThis as any).__cleared.sort())).toEqual(
+    [a, b, 'ui'].flatMap((id) => [id + ':network', id + ':code']).sort()
+  )
   expect(
     await app.evaluate(
-      async ({ session }, a) =>
-        (await session.fromPartition(`persist:mylike-${a}`).cookies.get({ name: 'fixture_login' })).length,
-      a
+      async ({ session }, ids) =>
+        Promise.all(
+          ids.map(
+            async (id) =>
+              (await session.fromPartition(`persist:mylike-${id}`).cookies.get({ name: 'fixture_login' }))[0]
+                ?.value
+          )
+        ),
+      [a, b]
     )
-  ).toBe(1)
+  ).toEqual([a, b])
+  await page.getByRole('button', { name: '账号', exact: true }).click()
   await expect(page.getByRole('button', { name: '退出当前登录', exact: true })).toHaveCount(0)
   expect((await invoke('logoutAccount', { accountId: a })).ok).toBe(true)
   expect(
@@ -229,7 +301,13 @@ test('renames, clears cache without login loss, logs out only one session, and p
   ).toEqual([0, 1])
   expect((await invoke('query', { accountId: a })).data.total).toBe(2)
   expect((await invoke('snapshot')).data.accounts.find((x: any) => x.id === a).lastVerifiedAt).toBeNull()
-  expect((await invoke('backup')).ok).toBe(true)
+  mkdirSync(join(profile, 'backups'), { recursive: true })
+  const fixtureDb = new DatabaseSync(join(profile, 'mylike.sqlite'))
+  try {
+    fixtureDb.prepare('VACUUM INTO ?').run(join(profile, 'backups', 'historical.sqlite'))
+  } finally {
+    fixtureDb.close()
+  }
   await page.getByRole('button', { name: '删除当前账号', exact: true }).click()
   await page.getByRole('button', { name: '确认删除账号', exact: true }).click()
   await expect(page.getByRole('dialog')).not.toBeVisible()
@@ -247,7 +325,13 @@ test('renames, clears cache without login loss, logs out only one session, and p
     db.close()
   }
   await app.close()
+  const partitions = join(profile, 'Partitions')
+  expect(existsSync(join(partitions, '.mylike-purge-' + a))).toBe(true)
   await launch()
+  expect(existsSync(join(partitions, 'mylike-' + a))).toBe(false)
+  expect(existsSync(join(partitions, '.mylike-purge-' + a))).toBe(false)
+  expect(existsSync(join(partitions, 'mylike-' + b))).toBe(true)
+  expect(existsSync(join(partitions, 'mylike-ui'))).toBe(true)
   expect((await invoke('snapshot')).data.activeAccountId).toBe(b)
   expect(
     await app.evaluate(
@@ -258,13 +342,64 @@ test('renames, clears cache without login loss, logs out only one session, and p
   ).toBe(1)
 })
 
+test('pins older unknown writes beyond 50 records and checks them without sending another write', async () => {
+  const accountId = await account()
+  await app.evaluate(() => {
+    ;(globalThis as any).__unknownFirst = true
+  })
+  const first = (await invoke('unlikeStart', { accountId, mode: 'single', workIds: ['1'] })).data
+  await expect.poll(async () => (await invoke('snapshot')).data.unlike?.unknown).toBe(1)
+  const db = new DatabaseSync(join(profile, 'mylike.sqlite'))
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    const task =
+      db.prepare(`INSERT INTO unlike_tasks(id,accountId,mode,remoteId,status,createdAt,updatedAt,source)
+      VALUES(?,?,'single',?,'completed',?,?,'likes')`)
+    const item = db.prepare(`INSERT INTO unlike_items(taskId,position,workId,title,status,updatedAt)
+      VALUES(?,0,?,?,?,?)`)
+    for (let i = 1; i <= 52; i++) {
+      const id = randomUUID(),
+        at = first.createdAt + i
+      task.run(id, accountId, first.remoteId, at, at)
+      item.run(id, String(i + 1), '历史作品 ' + i, i === 1 ? 'unknown' : 'success', at)
+    }
+    db.exec('COMMIT')
+  } finally {
+    db.close()
+  }
+  await page.reload()
+  await page.getByRole('button', { name: '任务', exact: true }).click()
+  const panel = page.getByRole('region', { name: '取消点赞任务', exact: true })
+  const status = page.getByRole('region', { name: '账号状态', exact: true })
+  const history = panel.getByRole('combobox', { name: '取消点赞历史任务' })
+  const check = panel.locator('.simple-task-actions').getByRole('button', { name: '检查结果', exact: true })
+  await expect(status).toContainText('有 2 条取消操作结果待确认')
+  await expect(panel.locator('.write-results')).toContainText('历史作品 1')
+  await history.click()
+  const options = page.getByRole('option')
+  await expect(options).toHaveCount(52)
+  await expect(options.nth(0)).toContainText('待确认')
+  await expect(options.nth(1)).toContainText('待确认')
+  await options.nth(1).click()
+  await expect(panel.locator('.write-results')).toContainText('受控作品 1')
+  await check.click()
+  await expect(status).toContainText('有 1 条取消操作结果待确认')
+  await expect(panel.locator('.write-results')).toContainText('历史作品 1')
+  await check.click()
+  await expect(panel.locator('.write-results')).toContainText('历史作品 52')
+  await expect(status).not.toContainText('取消操作结果待确认')
+  await expect(check).toHaveCount(0)
+  expect((await invoke('unlikeHistory', { accountId })).data).toHaveLength(50)
+  expect(await app.evaluate(() => (globalThis as any).__writeCalls.length)).toBe(1)
+})
+
 test('requires explicit batch confirmation, persists unknown results, verifies read-only and resumes only unsent items', async () => {
   const accountId = await account()
   await app.evaluate(() => {
     ;(globalThis as any).__unknownFirst = true
   })
   await page.getByRole('button', { name: '批量选择', exact: true }).click()
-  await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+  await page.getByRole('button', { name: '全选', exact: true }).click()
   await page.getByRole('button', { name: '取消抖音点赞', exact: true }).click()
   const modal = page.getByRole('dialog', { name: '取消抖音点赞' })
   await expect(modal).toContainText('2 条作品')

@@ -67,6 +67,27 @@
   min-width: 0;
   background: var(--surface2);
 }
+.shuffle-watched {
+  display: grid;
+  gap: 5px;
+}
+.shuffle-dialog .shuffle-watched label {
+  margin: 0;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  width: fit-content;
+  font-size: 13px;
+  font-weight: 600;
+}
+.shuffle-watched small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  padding-left: 23px;
+}
 .shuffle-footer {
   justify-content: space-between;
   border-top: 1px solid var(--line);

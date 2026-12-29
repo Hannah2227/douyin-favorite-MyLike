@@ -1,3 +1,4 @@
+import { historicalBackup } from '../helpers/storage-fixtures'
 import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, rmSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Store } from '../../src/main/storage/database'
 import { FavoritesService } from '../../src/main/favorites'
 import { RecoveryGate } from '../../src/main/recovery'
-import { parseFavoritesPage } from '../../src/main/douyin/parse'
+import { parseFavoriteFolders, parseFavoritesPage } from '../../src/main/douyin/parse'
 import { responseSummary } from '../../src/main/douyin/response-summary'
 import { AppError } from '../../src/main/errors'
 import type { Database } from '../../src/main/storage/client'
@@ -153,7 +154,7 @@ it('resumes a top update at its saved folder cursor without changing the full-sy
     ]
   })
   expect(top).toMatchObject({ stage: 'folder', folderId: '8', cursor: '0', foldersTotal: 2 })
-  top = save(store, top, { items: [work('1')], cursor: '9', hasMore: true })
+  top = save(store, top, { items: [work('2')], cursor: '9', hasMore: true })
   expect(top).toMatchObject({ folderId: '8', cursor: '9', status: 'running' })
   store.call('close', undefined)
 
@@ -168,7 +169,7 @@ it('resumes a top update at its saved folder cursor without changing the full-sy
   top = reopened.call('favoritesStart', { accountId: 'a', id: 'replacement', mode: 'update' })
   expect(top).toMatchObject({ id: 'head', folderId: '8', cursor: '9', status: 'running' })
   expect(() => save(reopened, top, { folderId: '10', items: [work('3')] })).toThrow(/范围/)
-  top = save(reopened, top, { items: [work('2')] })
+  top = save(reopened, top, { items: [work('1')] })
   expect(top).toMatchObject({ folderId: '10', cursor: '0', foldersDone: 1 })
   top = save(reopened, top, { items: [work('1')] })
   expect(top).toMatchObject({ status: 'completed', foldersDone: 2, added: 1 })
@@ -313,6 +314,152 @@ it('only commits bounded empty traversal with content and preserves old folder c
   expect(task.status).toBe('partial')
   expect(store.call('query', { ...query, folderId: '8' }).total).toBe(2)
 })
+it('stops each folder after two consecutive known pages, paginates the directory and keeps full sync exhaustive', () => {
+  const { store } = setup()
+  let scan = folders(store)
+  scan = save(store, scan, { items: [work('1'), work('2'), work('4')] })
+  scan = save(store, scan, { items: [work('3')] })
+  expect(scan.status).toBe('completed')
+  let task = store.call('favoritesStart', { accountId: 'a', id: 'head', mode: 'update' })
+  task = save(store, task, { items: [work('1')], hasMore: true, cursor: '10' })
+  task = save(store, task, {
+    folders: [{ id: '8', title: 'A', remoteCount: 4 }],
+    hasMore: true,
+    cursor: '11'
+  })
+  expect(task).toMatchObject({ stage: 'folders', cursor: '11' })
+  task = save(store, task, { folders: [{ id: '9', title: 'B', remoteCount: 1 }] })
+  expect(task.folderId).toBe('8')
+  task = save(store, task, { items: [work('3'), work('1')], hasMore: true, cursor: '12' })
+  expect(task).toMatchObject({ folderId: '8', cursor: '12', added: 0 })
+  task = save(store, task, { items: [work('2')], hasMore: true, cursor: '13' })
+  expect(task).toMatchObject({ folderId: '8', cursor: '13' })
+  task = save(store, task, { items: [work('4')], hasMore: true, cursor: '14' })
+  expect(task).toMatchObject({ folderId: '9', cursor: '0', foldersDone: 1 })
+  task = save(store, task, { items: [work('3')], hasMore: true, cursor: '15' })
+  expect(task).toMatchObject({ folderId: '9', cursor: '15' })
+  task = save(store, task, { items: [work('3')], hasMore: true, cursor: '16' })
+  expect(task).toMatchObject({ status: 'completed', foldersDone: 2 })
+  expect(store.call('query', { ...query, folderId: '8' }).total).toBe(4)
+  scan = folders(store, 'full-again')
+  scan = save(store, scan, { items: [work('1')], hasMore: true, cursor: '15' })
+  expect(scan).toMatchObject({ folderId: '8', cursor: '15', status: 'running' })
+})
+it.each([false, true])(
+  'revisits all head gaps across restart before accepting overlap (legacy: %s)',
+  (legacy) => {
+    const { store, file } = setup()
+    const start = { accountId: 'a', id: 'head', mode: 'update' as const }
+    let t = store.call('favoritesStart', start)
+    for (const id of ['1', '2', '3', '4']) {
+      t = save(store, t, {
+        items: [work(id)],
+        cursor: id,
+        hasMore: true,
+        ...(id === '2' || id === '4' ? { skipped: [{ position: 1 }] } : {})
+      })
+    }
+    t = save(store, t, { items: [work('5')] })
+    t = save(store, t, { folders: [] })
+    expect(t.status).toBe('partial')
+    store.call('close', undefined)
+    if (legacy) {
+      const raw = new DatabaseSync(file)
+      raw.exec('DROP TABLE saved_update_reviews')
+      raw.close()
+    }
+    const reopened = new Store(file)
+    stores.push(reopened)
+    t = reopened.call('favoritesStart', start)
+    t = save(reopened, t, { items: [work('1')], cursor: '1', hasMore: true })
+    expect(t).toMatchObject({ stage: 'all', cursor: '1' })
+    reopened.call('close', undefined)
+    const resumed = new Store(file)
+    stores.push(resumed)
+    t = resumed.call('favoritesStart', start)
+    for (const id of ['2', '3', '4']) {
+      t = save(resumed, t, {
+        items: [work(id), ...(id === '3' ? [] : [work(id + '0')])],
+        cursor: id,
+        hasMore: true
+      })
+      expect(t).toMatchObject({ stage: 'all', cursor: id })
+    }
+    t = save(resumed, t, { items: [work('5')] })
+    t = save(resumed, t, { folders: [] })
+    expect(t.status).toBe('completed')
+    expect(resumed.call('query', query).total).toBe(7)
+  }
+)
+it.each(['empty', 'defer'] as const)(
+  'rechecks a deep %s folder despite two known pages without making unaffected folders exhaustive',
+  (reason) => {
+    const { store } = setup()
+    const start = { accountId: 'a', id: 'head', mode: 'update' as const }
+    const directory = [
+      { id: '8', title: 'A', remoteCount: 5 },
+      { id: '9', title: 'B', remoteCount: 3 }
+    ]
+    const begin = () => {
+      let t = store.call('favoritesStart', start)
+      t = save(store, t, { items: [work('1')] })
+      t = save(store, t, { folders: directory })
+      return t
+    }
+    const prefix = (t: FavoritesTask) => {
+      t = save(store, t, { items: [work('1')], cursor: '10', hasMore: true })
+      return save(store, t, { items: [work('2')], cursor: '20', hasMore: true })
+    }
+    let t = prefix(begin())
+    if (reason === 'empty') {
+      t = save(store, t, {
+        items: [work('5')],
+        checkpointCursor: '20',
+        requestCursor: '40',
+        traversedCursors: ['20', '30', '40'],
+        incomplete: true
+      })
+    } else {
+      t = store.call('favoritesDefer', {
+        accountId: 'a',
+        mode: 'update',
+        taskId: t.id,
+        folderId: '8',
+        requestCursor: '20',
+        errorCode: 'EMPTY_PAGE_LIMIT',
+        reason: '待复查'
+      })
+    }
+    expect(t.folderId).toBe('9')
+    t = save(store, t, { items: [work('1'), work('2')] })
+    expect(t.status).toBe('partial')
+    t = prefix(begin())
+    expect(t).toMatchObject({ folderId: '8', cursor: '20' })
+    t = save(store, t, { items: [work('3')], cursor: '30', hasMore: true })
+    t = save(store, t, { items: [work('4')], cursor: '40', hasMore: true })
+    t = save(store, t, { items: [work('5')] })
+    expect(t.folderId).toBe('9')
+    t = prefix(t)
+    expect(t.status).toBe('completed')
+    expect(store.call('query', { ...query, folderId: '8' }).total).toBe(5)
+  }
+)
+it('continues past incomplete known folder pages in top updates', () => {
+  const { store } = setup()
+  save(store, folders(store, 'sync', 1), { items: [work('1')] })
+  let task = store.call('favoritesStart', { accountId: 'a', id: 'head', mode: 'update' })
+  task = save(store, task)
+  task = save(store, task, { folders: [{ id: '8', title: 'A', remoteCount: 2 }] })
+  task = save(store, task, { items: [work('1')], hasMore: true, cursor: '5' })
+  task = save(store, task, { items: [work('1')], skipped: [{ position: 1 }], hasMore: true, cursor: '10' })
+  task = save(store, task, { items: [work('1')], hasMore: true, cursor: '15' })
+  expect(task).toMatchObject({ folderId: '8', cursor: '15' })
+  task = save(store, task, { items: [work('1')], incomplete: true, hasMore: true, cursor: '20' })
+  expect(task).toMatchObject({ folderId: '8', cursor: '20' })
+  task = save(store, task, { items: [work('2')] })
+  expect(task.status).toBe('partial')
+  expect(store.call('query', { ...query, folderId: '8' }).total).toBe(2)
+})
 it('ends the all-favorites phase on a known page and refreshes folders independently of a paused full sync', () => {
   const { store } = setup()
   const sync = folders(store, 'sync', 1)
@@ -342,7 +489,7 @@ it(
     const { store, file, root } = setup()
     let task = store.call('favoritesStart', { accountId: 'a', id: 'update', mode: 'update' })
     task = save(store, task, { items: [work('1')], cursor: '9', hasMore: true })
-    store.call('backup', { reason: 'manual' })
+    historicalBackup(store)
     store.call('close', undefined)
     const reopened = new Store(file)
     stores.push(reopened)
@@ -395,6 +542,60 @@ it('keeps the v7 core layout and preserves current folder progress without an in
   expect(db.prepare('PRAGMA quick_check').get()?.quick_check).toBe('ok')
   db.close()
 })
+it.each(['sync', 'update'] as const)(
+  'defers an empty folder after five further pages and continues during %s',
+  async (mode) => {
+    const { store } = setup()
+    store.call('favoriteConfirm', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      work: work('1'),
+      folder: { id: '8', title: 'A', remoteCount: 1, localCount: 0 }
+    })
+    const calls: string[] = []
+    let recovered = false
+    const path = ['0', '20', '40', '60', '80', '100', '120']
+    const instance = service(store, async (_id, op, params) => {
+      if (op === 'favorites')
+        return { status_code: 0, has_more: 0, cursor: '0', aweme_list: [{ aweme_id: '1' }] }
+      if (op === 'folders')
+        return {
+          status_code: 0,
+          has_more: 0,
+          cursor: '0',
+          collects_list: [
+            { collects_id: '8', collects_name: 'A', aweme_count: 1 },
+            { collects_id: '9', collects_name: 'B', aweme_count: 1 }
+          ]
+        }
+      calls.push(params.collects_id + '-' + params.cursor)
+      if (params.collects_id === '9')
+        return { status_code: 0, has_more: 0, cursor: '0', aweme_list: [{ aweme_id: '2' }] }
+      if (recovered) return { status_code: 0, has_more: 0, cursor: '0', aweme_list: [{ aweme_id: '1' }] }
+      return { status_code: 0, has_more: 1, cursor: path[path.indexOf(params.cursor) + 1], aweme_list: null }
+    })
+    await instance.start('a', mode)
+    await settled(instance)
+    expect(calls).toEqual([...path.slice(0, 6).flatMap((v) => ['8-' + v, '8-' + v]), '9-0', '9-0'])
+    expect(store.call('favoritesTask', { accountId: 'a', mode })).toMatchObject({
+      status: 'partial',
+      foldersDone: 1,
+      foldersDeferred: 1,
+      issues: [{ folderId: '8', errorCode: 'EMPTY_PAGE_LIMIT' }]
+    })
+    expect(store.call('query', { ...query, folderId: '8' }).total).toBe(1)
+    expect(store.call('query', { ...query, folderId: '9' }).total).toBe(1)
+    recovered = true
+    await instance.start('a', mode)
+    await settled(instance)
+    expect(store.call('favoritesTask', { accountId: 'a', mode })).toMatchObject({
+      status: 'completed',
+      foldersDone: 2,
+      foldersDeferred: 0,
+      issues: []
+    })
+  }
+)
 it('continues good folders after a contradictory empty folder, without reporting full success', async () => {
   const { store } = setup()
   store.call('favoriteConfirm', {
@@ -452,14 +653,11 @@ it('stops for systemic auth failures instead of skipping more folders', async ()
     errorCode: 'RATE_LIMITED'
   })
 })
-it('bounds consecutive malformed folder failures and readonly diagnostics never change progress', async () => {
+it('bounds consecutive malformed folder failures', async () => {
   const { store } = setup()
   folders(store, 'sync', 4)
   store.call('favoritesUpdate', { accountId: 'a', taskId: 'sync', status: 'paused', reason: null })
   const instance = service(store, async () => ({ status_code: 0, has_more: 1, cursor: '8' }))
-  const before = store.call('favoritesTask', { accountId: 'a' })
-  await expect(instance.probe('a')).rejects.toThrow(/缺少有效/)
-  expect(store.call('favoritesTask', { accountId: 'a' })).toEqual(before)
   await instance.start('a')
   await settled(instance)
   expect(store.call('favoritesTask', { accountId: 'a' })).toMatchObject({
@@ -507,7 +705,115 @@ it('allows one SDK page recovery but bounds persistent page failures', async () 
     errorCode: 'BROWSER_NOT_READY'
   })
 })
-it('rechecks a stable empty page before traversing and commits the resulting content atomically', async () => {
+it('requires an explicit null directory, business success and a usable cursor', () => {
+  const data = { status_code: 0, has_more: 1, cursor: '9', collects_list: null }
+  const parse = (patch: Record<string, unknown>) =>
+    parseFavoriteFolders({ ...data, ...patch }, { allowEmpty: true })
+  expect(parse({})).toEqual({ folders: [], cursor: '9', hasMore: true })
+  for (const invalid of [
+    { status_code: 1 },
+    { status_code: undefined },
+    { cursor: '0' },
+    { cursor: undefined },
+    { collects_list: undefined },
+    { collects_list: {} },
+    { has_more: undefined }
+  ])
+    expect(() => parse(invalid)).toThrow()
+  expect(() => parseFavoriteFolders(data)).toThrow()
+})
+it('requires explicit success, list and cursor to traverse null favorite pages', () => {
+  const data = { status_code: 0, has_more: 1, cursor: '9', aweme_list: null }
+  const parse = (value: Record<string, unknown>) => parseFavoritesPage(value, { allowEmpty: true })
+  expect(parse(data)).toMatchObject({ received: 0, cursor: '9', hasMore: true })
+  for (const invalid of [
+    { status_code: 1 },
+    { status_code: undefined },
+    { cursor: '0' },
+    { aweme_list: undefined },
+    { aweme_list: {} },
+    { has_more: undefined }
+  ])
+    expect(() => parse({ ...data, ...invalid })).toThrow()
+})
+
+it.each([
+  ['sync', []],
+  ['update', []],
+  ['sync', null],
+  ['update', null]
+] as const)(
+  'reads each nonterminal empty page twice in every favorite stage during %s with %j',
+  async (mode, empty) => {
+    const { store } = setup()
+    const calls: string[] = []
+    const instance = service(store, async (_id, operation, params) => {
+      calls.push(operation + '-' + params.cursor)
+      const first = params.cursor === '0'
+      return {
+        status_code: 0,
+        has_more: first ? 1 : 0,
+        cursor: first ? '42' : '0',
+        ...(operation === 'folders'
+          ? { collects_list: first ? empty : [{ collects_id: '8', collects_name: '夹', aweme_count: 1 }] }
+          : { aweme_list: first ? empty : [{ aweme_id: '1' }] })
+      }
+    })
+    await instance.start('a', mode)
+    await settled(instance)
+    expect(calls).toEqual(
+      ['favorites', 'folders', 'folderItems'].flatMap((op) => [op + '-0', op + '-0', op + '-42', op + '-42'])
+    )
+    expect(store.call('query', { ...query, folderId: '8' }).total).toBe(1)
+  }
+)
+it.each([{ empty: null }, { empty: [] }])(
+  'keeps timestamp-shaped favorite cursors within the five-hop limit for %j',
+  async ({ empty }) => {
+    const { store } = setup()
+    const calls: string[] = []
+    const instance = service(store, async (_id, _op, params) => {
+      calls.push(params.cursor)
+      return {
+        status_code: 0,
+        has_more: 1,
+        cursor: String(1750000000000 - Math.ceil(calls.length / 2) * 1000),
+        aweme_list: empty
+      }
+    })
+    await instance.start('a')
+    await settled(instance)
+    expect(calls).toEqual(
+      ['0', ...Array.from({ length: 5 }, (_, i) => String(1750000000000 - (i + 1) * 1000))].flatMap((v) => [
+        v,
+        v
+      ])
+    )
+    expect(store.call('favoritesTask', { accountId: 'a' })).toMatchObject({
+      status: 'paused',
+      cursor: '0',
+      pages: 0
+    })
+  }
+)
+it('keeps favorite works that reappear on the confirmation read', async () => {
+  const { store } = setup()
+  const cursors: string[] = []
+  const instance = service(store, async (_id, op, params) => {
+    if (op === 'folders') return { status_code: 0, has_more: 0, collects_list: [] }
+    cursors.push(params.cursor)
+    if (cursors.length === 1) return { status_code: 0, has_more: 1, cursor: '5', aweme_list: null }
+    return params.cursor === '0'
+      ? { status_code: 0, has_more: 1, cursor: '5', aweme_list: [{ aweme_id: '1' }] }
+      : { status_code: 0, has_more: 0, cursor: '0', aweme_list: [{ aweme_id: '2' }] }
+  })
+  await instance.start('a')
+  await settled(instance)
+  expect(cursors).toEqual(['0', '0', '5', '5'])
+  expect(store.call('query', query).total).toBe(2)
+  expect(store.call('favoritesTask', { accountId: 'a' })?.status).toBe('completed')
+})
+it('reads an empty favorite page twice and confirms the terminal page before committing', async () => {
   const { store } = setup()
   const cursors: string[] = []
   const instance = service(store, async (_id, operation, params) => {
@@ -662,52 +968,34 @@ it('does not announce a committed page when the folder transaction rolls back', 
   expect(store.call('favoriteFolders', { accountId: 'a' }).map((folder) => folder.localCount)).toEqual([0, 0])
 })
 
-it.each(['unusable next page', 'readable next page', 'recovered original page'] as const)(
-  'verifies the persisted checkpoint with a %s',
-  async (scenario) => {
-    const { store } = setup()
-    let task = store.call('favoritesStart', { accountId: 'a', id: 'sync' })
-    task = save(store, task, { items: [work('1')], cursor: '5', hasMore: true })
-    task = store.call('favoritesUpdate', {
-      accountId: 'a',
-      taskId: task.id,
-      status: 'paused',
-      reason: 'old failure',
-      errorCode: 'UPSTREAM_CHANGED'
-    })
-    const calls: string[] = []
-    const instance = service(store, async (_id, operation, params) => {
-      if (operation === 'folders') return { status_code: 0, has_more: 0, collects_list: [] }
-      calls.push(params.cursor)
-      if (params.cursor === '5' && scenario !== 'recovered original page')
-        return { status_code: 0, has_more: 1, cursor: '6', aweme_list: null }
-      if (scenario === 'unusable next page')
-        return { status_code: 0, has_more: 1, cursor: '7', aweme_list: [{ invalid: true }] }
-      return { status_code: 0, has_more: 0, cursor: '0', aweme_list: [{ aweme_id: '2' }] }
-    })
-    const verify = () =>
-      instance.verifyCheckpoint(
-        task,
-        async () => store.call('accounts', undefined)[0]!,
-        () => {}
-      )
-    if (scenario === 'unusable next page') {
-      await expect(verify()).rejects.toMatchObject({ code: 'FAVORITE_EMPTY_PAGE' })
-      expect(store.call('favoritesTask', { accountId: 'a' })).toEqual(task)
-      expect(instance.checkpointHealth(task)).toMatchObject({ status: 'uncertain', failures: 1 })
-      expect(calls).toEqual(['5', '5', '6'])
-      expect(store.call('query', query).total).toBe(1)
-    } else {
-      await expect(verify()).resolves.toMatchObject({ status: 'running', stage: 'folders' })
-      await settled(instance)
-      expect(calls).toEqual(scenario === 'readable next page' ? ['5', '5', '6', '6'] : ['5', '5'])
-      expect(store.call('query', query).total).toBe(2)
-      expect(store.call('favoritesTask', { accountId: 'a' })?.status).toBe('completed')
-    }
-  }
-)
+it.each(['sync', 'update'] as const)('resumes %s only from its own saved cursor', async (mode) => {
+  const { store } = setup()
+  const calls: string[] = []
+  let fail = true
+  const instance = service(store, async (_id, operation, params) => {
+    if (operation === 'folders') return { status_code: 0, has_more: 0, collects_list: [] }
+    calls.push(params.cursor)
+    if (params.cursor === '0')
+      return { status_code: 0, aweme_list: [{ aweme_id: '1' }], cursor: '5', has_more: 1 }
+    if (fail) return { status_code: 0, aweme_list: null, cursor: '5', has_more: 1 }
+    return { status_code: 0, aweme_list: [{ aweme_id: '2' }], cursor: '0', has_more: 0 }
+  })
+  await instance.start('a', mode)
+  await settled(instance)
+  const task = store.call('favoritesTask', { accountId: 'a', mode })!
+  expect(task).toMatchObject({ status: 'paused', cursor: '5' })
+  fail = false
+  await instance.start('a', mode)
+  await settled(instance)
+  expect(calls).toEqual(['0', '5', '5', '5'])
+  expect(store.call('favoritesTask', { accountId: 'a', mode })).toMatchObject({
+    id: task.id,
+    status: 'completed'
+  })
+  expect(store.call('query', query).total).toBe(2)
+})
 
-it('stops a checkpoint verification before a late page can commit or launch collection', async () => {
+it('stops a resumed task before a late page can commit', async () => {
   const { store } = setup()
   let task = store.call('favoritesStart', { accountId: 'a', id: 'sync' })
   task = save(store, task, { items: [work('1')], cursor: '5', hasMore: true })
@@ -730,21 +1018,11 @@ it('stops a checkpoint verification before a late page can commit or launch coll
     await blocked
     return { status_code: 0, has_more: 1, cursor: '6', aweme_list: [{ aweme_id: '2' }] }
   })
-  let resumed = false
-  const verified = instance.verifyCheckpoint(
-    task,
-    async () => store.call('accounts', undefined)[0]!,
-    () => {
-      resumed = true
-    }
-  )
-  const rejected = expect(verified).rejects.toMatchObject({ code: 'CANCELLED' })
+  await instance.start('a')
   await requestStarted
   const stopping = instance.control('a', task.id, 'stop')
   release()
-  await rejected
   await stopping
-  expect(resumed).toBe(false)
   expect(store.call('favoritesTask', { accountId: 'a' })).toMatchObject({ status: 'stopped', cursor: '5' })
   expect(store.call('query', query).total).toBe(1)
 })

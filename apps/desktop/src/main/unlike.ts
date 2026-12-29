@@ -14,6 +14,7 @@ type Run = <T>(
 // it never cancels a write and then automatically retries it.
 export class UnlikeService {
   private loop: Promise<void> | null = null
+  private current: Pick<UnlikeTask, 'accountId' | 'id'> | null = null
   private stopped = false
   private wake: (() => void) | null = null
   constructor(
@@ -52,7 +53,8 @@ export class UnlikeService {
     this.launch(task)
     return task
   }
-  async stop(): Promise<void> {
+  async stop(scope?: { accountId: string; taskId: string }): Promise<void> {
+    if (scope && (scope.accountId !== this.current?.accountId || scope.taskId !== this.current.id)) return
     this.stopped = true
     this.wake?.()
     await this.loop
@@ -71,7 +73,9 @@ export class UnlikeService {
   }
   private launch(task: UnlikeTask): void {
     this.stopped = false
+    this.current = task
     this.loop = this.process(task).finally(() => {
+      this.current = null
       this.loop = null
       this.changed()
     })
@@ -83,6 +87,7 @@ export class UnlikeService {
   private async process(task: UnlikeTask): Promise<void> {
     const scope = { accountId: task.accountId, taskId: task.id }
     const favorite = task.source === 'favorites'
+    let unsentWorkId: string | undefined
     try {
       while (!this.stopped) {
         const item = await this.db.call('unlikeNext', scope)
@@ -152,13 +157,20 @@ export class UnlikeService {
               }
               await this.db.call('unlikeReserve', { ...scope, workId: item.workId })
               reserved = true
-              // No await between reservation and issuing the write. From here onward,
-              // any unconfirmed result is unknown, including a page navigation.
+              // Stop may arrive during the SQLite round trip or the engine's
+              // async page checks. Only these pre-dispatch gates can undo inflight.
+              const beforeDispatch = () => {
+                if (!this.stopped) return
+                unsentWorkId = item.workId
+                throw new AppError('CANCELLED', '已停止，未发送取消请求。')
+              }
+              beforeDispatch()
               sent = true
               const result = await this.engine.request(
                 task.accountId,
                 favorite ? 'favoriteRemove' : 'unlike',
-                { aweme_id: item.workId, ...(favorite ? { aweme_type: awemeType } : {}) }
+                { aweme_id: item.workId, ...(favorite ? { aweme_type: awemeType } : {}) },
+                { beforeDispatch }
               )
               parseUnlikeResult(result)
               await this.db.call('unlikeFinish', {
@@ -174,7 +186,7 @@ export class UnlikeService {
             true
           )
         } catch (error) {
-          if (this.stopped && !reserved && !sent) break
+          if (unsentWorkId || (this.stopped && !reserved && !sent)) break
           const code = error instanceof AppError ? error.code : 'STORAGE_ERROR'
           if (favorite && code === 'CONTENT_UNAVAILABLE') {
             const reason = `${error instanceof AppError ? error.message : '作品不可访问。'} 已跳过并保留本地记录，未自动重发。`
@@ -229,6 +241,7 @@ export class UnlikeService {
       await this.db.call('unlikeUpdate', {
         ...scope,
         status: 'stopped',
+        unsentWorkId,
         reason: '已停止后续未发送项；已发出请求的结果已单独保存。'
       })
     } catch (error) {

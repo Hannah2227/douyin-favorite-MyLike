@@ -5,7 +5,7 @@ import type { DouyinEngine } from './douyin/engine'
 import { parseLikedPage } from './douyin/parse'
 import { AppError, publicError } from './errors'
 import { PageProgress, EndConfirmation, EmptyPageTraversal } from './read-recovery'
-import { collectionPolicy as policy } from './collection-policy'
+import { COLLECTION_PAGE_SIZE, collectionPolicy as policy } from './collection-policy'
 import { readRecovery } from './recovery'
 import type { RuntimeEventInput } from '../shared/runtime-events'
 
@@ -15,6 +15,17 @@ type Runner = <T>(
   background?: boolean
 ) => Promise<T>
 type Policy = typeof policy
+
+export function likedParameters(remoteId: string, cursor: string) {
+  return {
+    sec_user_id: remoteId,
+    max_cursor: cursor,
+    min_cursor: '0',
+    count: COLLECTION_PAGE_SIZE,
+    publish_video_strategy_type: '2',
+    pc_client_type: '1'
+  }
+}
 
 export class CollectionService {
   private controller: AbortController | null = null
@@ -29,21 +40,26 @@ export class CollectionService {
     private readonly identity: (accountId: string, check: () => void) => Promise<Account>,
     private readonly changed: (committed?: boolean) => void,
     private readonly timing: Policy = policy,
-    private readonly report: (accountId: string, event: RuntimeEventInput) => void = () => {}
+    private readonly report: (accountId: string, event: RuntimeEventInput) => void = () => {},
+    private readonly interrupted?: (task: CollectionTask) => void
   ) {}
   get running(): boolean {
     return !!this.loop
   }
-  private launch(task: CollectionTask): void {
+  private launch(task: CollectionTask) {
     this.current = task
     const controller = new AbortController()
     this.controller = controller
-    this.loop = this.collect(task, controller.signal).finally(() => {
-      this.activity = null
-      this.loop = null
-      this.controller = null
-      this.changed()
-    })
+    this.loop = Promise.resolve()
+      .then(() => {
+        if (!controller.signal.aborted) return this.collect(task, controller.signal)
+      })
+      .finally(() => {
+        this.activity = null
+        this.loop = null
+        this.controller = null
+        this.changed()
+      })
     this.changed()
   }
   async start(accountId: string, mode: CollectionTask['mode']): Promise<CollectionTask> {
@@ -145,6 +161,7 @@ export class CollectionService {
         }
         this.activity = 'waiting'
         this.changed()
+        let nextDelay = this.timing.interval
         const saved = await this.run(
           task.accountId,
           async (check) => {
@@ -158,17 +175,13 @@ export class CollectionService {
             try {
               const account = await this.identity(task.accountId, guard)
               guard()
-              const page = parseLikedPage(
-                await this.engine.request(task.accountId, 'likes', {
-                  sec_user_id: account.remoteId!,
-                  max_cursor: traversal.cursor,
-                  min_cursor: '0',
-                  count: '18',
-                  publish_video_strategy_type: '2',
-                  pc_client_type: '1'
-                }),
-                { allowEmpty: true }
+              const response = await this.engine.request(
+                task.accountId,
+                'likes',
+                likedParameters(account.remoteId!, traversal.cursor),
+                { collectionTaskId: task.id }
               )
+              const page = parseLikedPage(response, { allowEmpty: true })
               guard()
               const confirmed = ending.check(
                 `${task.phase}:${traversal.cursor}`,
@@ -176,11 +189,15 @@ export class CollectionService {
                 page.hasMore
               )
               if (page.hasMore && !page.items.length) {
-                traversal.check(page.cursor)
-                this.activity = 'probing'
+                const action = traversal.check(page.cursor, 'likes', response.aweme_list === null)
+                const confirming = action !== 'advance'
+                if (confirming) nextDelay = this.timing.retry * (action === 'recheck' ? 3 : 1)
+                this.activity = confirming ? 'confirming' : 'probing'
                 return null
               }
               if (!confirmed) {
+                traversal.pendingEnd()
+                nextDelay = this.timing.retry
                 this.activity = 'confirming'
                 this.report(task.accountId, {
                   kind: 'task',
@@ -219,8 +236,7 @@ export class CollectionService {
         this.current = task
         segmentPages++
         this.changed()
-        if (task.status === 'running')
-          await this.wait(saved ? this.timing.interval : this.timing.retry, signal)
+        if (task.status === 'running') await this.wait(nextDelay, signal)
       } catch (error) {
         if (signal.aborted) return
         const detail = publicError(error)
@@ -256,7 +272,7 @@ export class CollectionService {
           continue
         }
         try {
-          await this.db.call('updateCollection', {
+          const paused = await this.db.call('updateCollection', {
             accountId: task.accountId,
             taskId: task.id,
             status: 'paused',
@@ -267,6 +283,7 @@ export class CollectionService {
               ? 'NO_AVAILABLE_ITEMS'
               : detail.code
           })
+          if (detail.code === 'VERIFICATION_REQUIRED' && !signal.aborted) this.interrupted?.(paused)
         } catch {
           console.error('[MyLike] Collection paused; progress could not be updated.')
         }

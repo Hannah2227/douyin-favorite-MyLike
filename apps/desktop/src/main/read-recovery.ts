@@ -1,3 +1,4 @@
+import { MAX_PAGE_REQUESTS } from './collection-policy'
 import { AppError } from './errors'
 
 // Shared policy for read-only collection. No remote write uses these retries.
@@ -26,12 +27,13 @@ export const rebuildReadPage = (code: string, retries: number, visible: boolean)
 export const readRetryDelay = (code: string, retry: number, base: number) =>
   base * (['EMPTY_PAGE', 'EMPTY_RESPONSE'].includes(code) ? 5 : 1) * 3 ** retry
 
-/** Probe only platform-supplied cursors; the durable checkpoint stays at the
- * anchor until actual content or a confirmed end can be committed with it. */
+/** All probes stay in memory until a page can be committed with its path. */
 export class EmptyPageTraversal {
   private cursors: string[]
-  private candidate = ''
+  private candidate: string | null = null
   private changes = 0
+  private sawNull = false
+  private extraRead = false
   constructor(anchor: string) {
     this.cursors = [anchor]
   }
@@ -41,18 +43,39 @@ export class EmptyPageTraversal {
   get requests() {
     return [...this.cursors]
   }
-  check(next: string): 'confirm' | 'advance' {
+  resetConfirmation() {
+    this.candidate = null
+    this.changes = 0
+    this.sawNull = false
+    this.extraRead = false
+  }
+  // A terminal candidate can alternate with a nonterminal empty page.
+  // Both must share the same retry budget at this cursor.
+  pendingEnd() {
+    this.candidate = null
+    if (++this.changes >= 3) throw new AppError('END_UNCONFIRMED', '平台结束标记反复变化，已保留原断点。')
+  }
+  check(next: string, source: 'likes' | 'favorites', nullList = false): 'confirm' | 'recheck' | 'advance' {
     if (this.cursors.includes(next)) throw new AppError('EMPTY_PAGE', '空页返回重复或循环游标，断点未推进。')
-    if (next !== this.candidate) {
+    // Zero starts the likes feed. Subsequent time cursors must move toward older likes.
+    if (source === 'likes' && this.cursor !== '0' && BigInt(next) >= BigInt(this.cursor))
+      throw new AppError('CURSOR_STALLED', '喜欢空页游标未向历史方向推进，已保留原断点。')
+    if (source === 'likes' && nullList) this.sawNull = true
+    if (this.candidate !== next) {
+      if (++this.changes >= 3) throw new AppError('CURSOR_STALLED', '空页返回的游标反复变化，已保留原断点。')
       this.candidate = next
-      if (++this.changes >= 3) throw new AppError('EMPTY_PAGE', '空页返回游标反复变化，断点未推进。')
       return 'confirm'
     }
-    if (this.cursors.length >= 6)
+    // A transient null used to get a second retry. Keep that opportunity
+    // even if the other read was an empty array. Never count it as a new hop.
+    if (this.sawNull && this.changes === 1 && !this.extraRead) {
+      this.extraRead = true
+      return 'recheck'
+    }
+    if (this.cursors.length >= MAX_PAGE_REQUESTS)
       throw new AppError('EMPTY_PAGE_LIMIT', '连续空页探查达到上限，尚未确认末尾，原断点保留。')
+    this.resetConfirmation()
     this.cursors.push(next)
-    this.candidate = ''
-    this.changes = 0
     return 'advance'
   }
 }

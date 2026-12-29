@@ -1,5 +1,7 @@
+import { ActionLabel } from './ActionLabel'
 import { useEffect, useRef, useState } from 'react'
-import { Folder, FolderOpen, Pencil, Plus, PlusCircle, SlidersHorizontal, Trash2, X } from 'lucide-react'
+import { Select } from './Select'
+import { FolderOpen, Pencil, Plus, PlusCircle, SlidersHorizontal, Trash2, X } from 'lucide-react'
 import type { LocalFolderChange, Outputs } from '../../shared/contracts'
 import { call } from './api'
 import './favorite-dialog.css'
@@ -10,11 +12,13 @@ type FolderEdit = { action: 'create' } | { action: 'rename' | 'delete'; folder: 
 export function LocalFolderFilter({
   accountId,
   revision,
+  visible,
   folderId,
   select
 }: {
   accountId: string
   revision: number
+  visible: boolean
   folderId?: string | null
   select: (id: string | null) => void
 }) {
@@ -24,6 +28,8 @@ export function LocalFolderFilter({
   const [managerMode, setManagerMode] = useState<'list' | 'create' | null>(null)
 
   useEffect(() => {
+    // Watching a queue can change counts on every track. Refresh once on return.
+    if (!visible) return
     let current = true
     void call(window.mylike.invoke('localFolders', { accountId }))
       .then((value) => {
@@ -37,7 +43,7 @@ export function LocalFolderFilter({
     return () => {
       current = false
     }
-  }, [accountId, revision, retry])
+  }, [accountId, revision, retry, visible])
 
   useEffect(() => {
     if (!folders || error || folders.some(({ id }) => id === folderId)) return
@@ -47,22 +53,14 @@ export function LocalFolderFilter({
 
   return (
     <div className="local-folder-filter">
-      <div className="local-folder-tabs" role="group" aria-label="本地文件夹">
-        {folders?.map(({ id, title, count }) => (
-          <button
-            key={id}
-            aria-pressed={id === folderId}
-            aria-label={title}
-            aria-description={`${count} 条作品`}
-            title={`${title} · ${count} 条作品`}
-            onClick={() => select(id)}
-          >
-            <Folder size={16} />
-            <span>{title}</span>
-            <small className="local-folder-count">{count}</small>
-          </button>
-        ))}
-      </div>
+      {!!folders?.length && (
+        <Select
+          label="本地文件夹"
+          value={folderId ?? ''}
+          options={folders.map(({ id, title, count }) => ({ value: id, label: title + ' · ' + count }))}
+          onChange={select}
+        />
+      )}
       <div className="local-folder-actions">
         <button disabled={!folders} onClick={() => setManagerMode('create')}>
           <Plus size={16} />
@@ -217,7 +215,9 @@ function LocalFolderManager({
               className={edit.action === 'delete' ? 'danger-button' : 'primary'}
               disabled={busy || (edit.action !== 'delete' && !name.trim())}
             >
-              {busy ? '正在处理…' : edit.action === 'delete' ? '确认删除文件夹' : '保存'}
+              <ActionLabel>
+                {busy ? '正在处理…' : edit.action === 'delete' ? '确认删除文件夹' : '保存'}
+              </ActionLabel>
             </button>
           </div>
         </form>
@@ -233,22 +233,28 @@ function LocalFolderManager({
                 <span title={folder.title}>{folder.title}</span>
                 <small className="local-folder-count">{folder.count} 条</small>
               </span>
-              <button
-                type="button"
-                aria-label={`重命名 ${folder.title}`}
-                title="重命名"
-                onClick={() => open({ action: 'rename', folder })}
-              >
-                <Pencil size={15} />
-              </button>
-              <button
-                type="button"
-                aria-label={`删除 ${folder.title}`}
-                title="删除文件夹"
-                onClick={() => open({ action: 'delete', folder })}
-              >
-                <Trash2 size={15} />
-              </button>
+              {folder.watched ? (
+                <small className="local-folder-count">系统文件夹</small>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    aria-label={`重命名 ${folder.title}`}
+                    title="重命名"
+                    onClick={() => open({ action: 'rename', folder })}
+                  >
+                    <Pencil size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`删除 ${folder.title}`}
+                    title="删除文件夹"
+                    onClick={() => open({ action: 'delete', folder })}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </>
+              )}
             </div>
           ))}
         </div>

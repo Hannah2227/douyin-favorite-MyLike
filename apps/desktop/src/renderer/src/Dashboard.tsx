@@ -5,16 +5,14 @@ import {
   Database,
   Plus,
   CalendarDays,
-  TrendingUp,
-  Users,
+  ArrowUpRight,
   ChevronLeft,
   ChevronRight
 } from 'lucide-react'
-import { useState } from 'react'
+import { useState, useEffect, type CSSProperties } from 'react'
 import type { Account, LibraryOverview } from '../../shared/contracts'
 import './dashboard.css'
 import './dashboard-extra.css'
-import { BrandMark } from './BrandMark'
 import { CoverArtwork } from './CoverArtwork'
 import { WorkTypeBadge } from './WorkTypeBadge'
 import { formatBytes } from './format'
@@ -27,7 +25,26 @@ type Props = {
   openLikes: (target: DashboardFilter) => void
 }
 const number = (value: number | undefined) => (value === undefined ? '—' : String(value))
-const AUTHOR_PAGE_SIZE = 6
+const AUTHOR_PAGE_SIZE = 10
+
+function currentGreeting() {
+  const hour = new Date().getHours()
+  return hour < 5 || hour >= 18 ? '晚上好' : hour < 12 ? '早上好' : '下午好'
+}
+
+function Greeting() {
+  const [text, setText] = useState(currentGreeting)
+  useEffect(() => {
+    const refresh = () => setText(currentGreeting())
+    const timer = setInterval(refresh, 60000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [])
+  return text
+}
 
 function ChartPagination({
   label,
@@ -73,19 +90,30 @@ function DashboardBars({
   if (!items.length) return <div className="dashboard-empty">{empty}</div>
   const max = Math.max(1, ...items.map((item) => item.count))
   return (
-    <div className={`collection-chart${monthly ? ' collection-chart-months' : ''}`}>
-      {items.map(({ label, count, open }) => (
+    <div
+      style={{ '--month-width': Math.max(34, String(max).length * 8 + 4) + 'px' } as CSSProperties}
+      className={`collection-chart${monthly ? ' collection-chart-months' : ''}`}
+    >
+      {items.map(({ label, count, open }, i) => (
         <button
           type="button"
           className="chart-column"
+          data-peak={count === max || undefined}
+          data-empty={count === 0 || undefined}
+          style={
+            {
+              '--delay': Math.min(i, 12) * 24 + 'ms',
+              '--ratio': count ? Math.max(0.025, count / max) : 0
+            } as CSSProperties
+          }
           key={label}
           onClick={open}
           aria-label={`查看 ${label} · ${count} 条喜欢`}
           title={`查看 ${label} · ${count} 条喜欢`}
         >
-          <strong>{count}</strong>
           <span className="chart-track" aria-hidden="true">
-            <i style={{ height: (count ? Math.max(4, (100 * count) / max) : 0) + '%' }} />
+            <i />
+            <strong>{count}</strong>
           </span>
           <span className="chart-label">{label}</span>
         </button>
@@ -95,13 +123,14 @@ function DashboardBars({
 }
 
 function ActivityChart({ data, openLikes }: { data: LibraryOverview | null; openLikes: Props['openLikes'] }) {
-  const [requestedPage, setPage] = useState(0)
+  const [mode, setMode] = useState<'years' | 'months'>('years')
+  const [selectedYear, setSelectedYear] = useState<number | null>(null)
   const now = new Date()
   const currentYear = now.getFullYear()
   const earliestYear = data?.years.reduce((oldest, { year }) => Math.min(oldest, year ?? oldest), currentYear)
-  const pages = earliestYear === undefined ? 1 : currentYear - earliestYear + 2
-  const page = Math.min(requestedPage, pages - 1)
-  const year = page > 0 ? currentYear + 1 - page : null
+  const firstYear = earliestYear ?? currentYear
+  const calendarYear = Math.max(firstYear, Math.min(selectedYear ?? currentYear, currentYear))
+  const year = mode === 'months' ? calendarYear : null
   let items
   if (year === null) {
     items = data?.years.map(({ year, count }) => ({
@@ -119,14 +148,46 @@ function ActivityChart({ data, openLikes }: { data: LibraryOverview | null; open
     })
   }
   return (
-    <section className="dashboard-chart-card dashboard-bar-card" aria-label="作品年份分布">
+    <section className="dashboard-chart-card dashboard-bar-card activity-card" aria-label="作品年份分布">
       <div className="dashboard-section-title">
-        <TrendingUp size={16} />
         <h2>收录足迹</h2>
-        <span>{year === null ? '喜欢 · 按发布年份' : `喜欢 · ${year} 年`}</span>
-        <ChartPagination label="收录足迹" page={page} pages={pages} goTo={setPage} />
+        <span>{year === null ? '喜欢 · 按发布年份' : '喜欢 · 按发布月份'}</span>
+        <div className="activity-actions">
+          <div role="group" aria-label="收录足迹视图" className="activity-switch sliding-tabs">
+            {(['years', 'months'] as const).map((id, i) => (
+              <button key={id} type="button" aria-pressed={mode === id} onClick={() => setMode(id)}>
+                {['按年', '按月'][i]}
+              </button>
+            ))}
+          </div>
+          {mode !== 'years' ? (
+            <div className="chart-pagination" role="group" aria-label="月份分布年份">
+              <button
+                type="button"
+                aria-label="上一年"
+                disabled={calendarYear <= firstYear}
+                onClick={() => setSelectedYear(calendarYear - 1)}
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span aria-live="polite">{calendarYear} 年</span>
+              <button
+                type="button"
+                aria-label="下一年"
+                disabled={calendarYear >= currentYear}
+                onClick={() => setSelectedYear(calendarYear + 1 === currentYear ? null : calendarYear + 1)}
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          ) : (
+            <span className="year-span">
+              {firstYear} – {currentYear} 年
+            </span>
+          )}
+        </div>
       </div>
-      <DashboardBars items={items} empty="暂无喜欢作品" monthly={year !== null} />
+      <DashboardBars key={year ?? 'years'} items={items} empty="暂无喜欢作品" monthly={year !== null} />
     </section>
   )
 }
@@ -136,22 +197,41 @@ function AuthorChart({ data, openLikes }: { data: LibraryOverview | null; openLi
   const pages = Math.max(1, Math.ceil((data?.authors.length ?? 0) / AUTHOR_PAGE_SIZE))
   const page = Math.min(requestedPage, pages - 1)
   const start = page * AUTHOR_PAGE_SIZE
+  const authors = data?.authors.slice(start, start + AUTHOR_PAGE_SIZE)
   return (
     <section className="dashboard-chart-card dashboard-bar-card" aria-label="作者收录排行">
       <div className="dashboard-section-title">
-        <Users size={16} />
         <h2>作者榜</h2>
         <span>喜欢 · 按作者昵称</span>
         <ChartPagination label="作者榜" page={page} pages={pages} goTo={setPage} />
       </div>
-      <DashboardBars
-        items={data?.authors.slice(start, start + AUTHOR_PAGE_SIZE).map(({ nickname, count }) => ({
-          label: nickname,
-          count,
-          open: () => openLikes({ author: nickname })
-        }))}
-        empty="暂无作者统计"
-      />
+      {authors?.length ? (
+        <div className="leaders">
+          {authors.map(({ nickname, count }, i) => (
+            <button
+              className="leader"
+              key={nickname}
+              title={nickname}
+              aria-label={`查看 ${nickname} · ${count} 条喜欢`}
+              onClick={() => openLikes({ author: nickname })}
+            >
+              <span>{String(start + i + 1).padStart(2, '0')}</span>
+              <strong>{nickname}</strong>
+              <i>
+                <b
+                  style={{
+                    animationDelay: i * 35 + 'ms',
+                    width: Math.max(2, (100 * count) / Math.max(1, authors[0]!.count)) + '%'
+                  }}
+                />
+              </i>
+              <span>{count}</span>
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="dashboard-empty">{data ? '暂无作者统计' : '正在读取收录记录…'}</div>
+      )}
     </section>
   )
 }
@@ -165,28 +245,39 @@ function Anniversary({
 }) {
   const { search, beforeYear, items } = data
   const open = () => openLikes({ search, pastPublicationBeforeYear: beforeYear })
+  const [index, setIndex] = useState(0)
+  const current = Math.min(index, items.length - 1)
+  const work = items[current]
+  if (!work) return null
   return (
-    <section className="dashboard-chart-card" aria-label="往年今日">
-      <div className="dashboard-section-title">
-        <CalendarDays size={16} />
-        <h2>往年今日</h2>
-        <span>喜欢 · 按发布时间</span>
-      </div>
-      <div className="dashboard-anniversary">
-        {items.map(({ id, title, coverUrl, publishedAt, mediaType, isLive }) => {
-          const year = new Date(publishedAt * 1000).getFullYear()
-          return (
-            <button className="anniversary-work" key={id} type="button" onClick={open} title={title}>
-              <div className="anniversary-cover">
-                <CoverArtwork url={coverUrl} />
-                <WorkTypeBadge mediaType={mediaType} isLive={isLive} />
-              </div>
-              <strong>{title || '未命名作品'}</strong>
-              <span>{year} 年</span>
-            </button>
-          )
-        })}
-      </div>
+    <section className="flashback" aria-label="往年今日">
+      <CoverArtwork url={work.coverUrl} />
+      <button onClick={open} className="anniversary-work" title={work.title}>
+        <span role="heading" aria-level={2} className="memory-heading">
+          <CalendarDays size={16} />
+          往年今日
+          <small>
+            查看全部 <ArrowUpRight size={15} />
+          </small>
+        </span>
+        <span className="memory-year">
+          <WorkTypeBadge mediaType={work.mediaType} isLive={work.isLive} />
+          {new Date(work.publishedAt * 1000).getFullYear()} 年
+        </span>
+        <strong>{work.title || '未命名作品'}</strong>
+      </button>
+      {items.length > 1 && (
+        <div className="memory-tabs">
+          {items.map(({ id, title }, i) => (
+            <button
+              key={id}
+              aria-label={`预览第 ${i + 1} 条：${title}`}
+              aria-pressed={i === current}
+              onClick={() => setIndex(i)}
+            />
+          ))}
+        </div>
+      )}
     </section>
   )
 }
@@ -213,17 +304,13 @@ export function Dashboard({ account, overview, add, openLikes }: Props) {
     <div className="dashboard-scroll" role="region" aria-label="仪表盘内容">
       <section className="dashboard-hero" aria-label="账号与本地概览">
         <div className="dashboard-hero-identity">
-          <h2 title={account.name}>你好，{account.name}</h2>
-          <div className="dashboard-hero-date">
-            <CalendarDays size={14} />
-            <span>
-              {new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })}
-            </span>
-          </div>
+          <h2 title={account.name}>
+            <Greeting />，{account.name}。
+          </h2>
         </div>
         <div className="dashboard-metrics" role="group" aria-label="内容与数据统计">
           {[
-            { label: '本地内容', value: data?.total, icon: Heart },
+            { label: '收录作品', value: data?.total, icon: Heart },
             { label: '视频', value: data?.videos, icon: Film },
             { label: '图集', value: data?.galleries, icon: ImageIcon },
             {
@@ -241,11 +328,6 @@ export function Dashboard({ account, overview, add, openLikes }: Props) {
             </div>
           ))}
         </div>
-        <div className="dashboard-hero-art" aria-hidden="true">
-          <i />
-          <i />
-          <BrandMark size={74} />
-        </div>
       </section>
       {overview.error && (
         <div className="overview-error" role="alert">
@@ -254,8 +336,10 @@ export function Dashboard({ account, overview, add, openLikes }: Props) {
         </div>
       )}
       <ActivityChart data={data} openLikes={openLikes} />
-      <AuthorChart data={data} openLikes={openLikes} />
-      {!!data?.anniversary.items.length && <Anniversary data={data.anniversary} openLikes={openLikes} />}
+      <div className="dash-duo">
+        <AuthorChart data={data} openLikes={openLikes} />
+        {!!data?.anniversary.items.length && <Anniversary data={data.anniversary} openLikes={openLikes} />}
+      </div>
     </div>
   )
 }

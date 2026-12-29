@@ -10,8 +10,7 @@ export function GalleryPhoto({
   visible,
   live,
   report,
-  toggle,
-  fullscreen
+  toggle
 }: {
   url: string
   prepared?: PreparedPhoto
@@ -20,7 +19,6 @@ export function GalleryPhoto({
   live: boolean
   report?: (state: PhotoState) => void
   toggle: () => void
-  fullscreen: () => void
 }) {
   const [state, setState] = useState<PhotoState>('loading')
   const [retryForeground, setRetryForeground] = useState(false)
@@ -55,7 +53,7 @@ export function GalleryPhoto({
   }, [adopted, className, alt, visible, priority])
   useLayoutEffect(() => reportRef.current?.(state), [state, !!report])
   if (adopted) {
-    return <span ref={host} style={{ display: 'contents' }} onClick={toggle} onDoubleClick={fullscreen} />
+    return <span ref={host} style={{ display: 'contents' }} onClick={toggle} />
   }
   return (
     <img
@@ -65,7 +63,6 @@ export function GalleryPhoto({
       aria-hidden={!visible}
       fetchPriority={priority}
       onClick={toggle}
-      onDoubleClick={fullscreen}
       onLoad={async ({ currentTarget }) => {
         try {
           await currentTarget.decode()

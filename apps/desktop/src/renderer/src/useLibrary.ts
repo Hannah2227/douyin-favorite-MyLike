@@ -10,8 +10,10 @@ export type DashboardFilter =
   | { year: Filter['year']; month?: Filter['month'] }
   | { author: string }
   | { search: string; pastPublicationBeforeYear: number }
+  | { search: string; publicationOnly: true }
 const emptyPage: LibraryPage = { items: [], total: 0, years: [] }
 type Result = {
+  libraryKey: string
   scope: string
   number: number
   first: number
@@ -28,7 +30,8 @@ export function useLibrary(
   shown: boolean,
   revision: number,
   mode: AppPreferences['libraryMode'],
-  source?: 'favorites' | 'local'
+  source?: 'favorites' | 'local',
+  watchedFolderId?: string | null
 ) {
   const storageKey = accountId ? browseKey(accountId, source ?? 'likes') : ''
   const stored = useMemo(() => readBrowse(storageKey, accountId, source), [storageKey, accountId, source])
@@ -40,23 +43,48 @@ export function useLibrary(
       filter: { ...(old?.scope === storageKey ? old.filter : stored.filter), ...patch }
     }))
   }
-  const { search, mediaType: type, year, month, sort, folderId } = raw
+  const { search, mediaType: type, year, month, folderId } = raw
+  const watched = source === 'local' && !!folderId && folderId === watchedFolderId
+  const sort = raw.sort === 'watched' && !watched ? 'published' : raw.sort
+  const ignoreDate = sort === 'liked' || sort === 'watched'
   const visible = shown && (source !== 'local' || !!folderId)
   const filter = {
     ...raw,
-    year: sort === 'liked' ? null : year,
-    month: sort === 'liked' || year === 'unknown' ? null : month
+    sort,
+    year: ignoreDate ? null : year,
+    month: ignoreDate || year === 'unknown' ? null : month
   }
   const [position, setPosition] = useState({ scope: '', number: 1 })
   const [viewport, setViewport] = useState({ scope: '', number: 1 })
   const [result, setResult] = useState<Result | null>(null)
+  // Cover changes do not invalidate the filter, years, count or scroll anchor.
+  useEffect(
+    () =>
+      window.mylike.onCoverChanged(({ accountId: owner, workId, coverUrl }) => {
+        if (owner !== accountId) return
+        setResult((old) => {
+          if (!old?.page.items.some((w) => w.id === workId && w.coverUrl !== coverUrl)) return old
+          return {
+            ...old,
+            page: {
+              ...old.page,
+              items: old.page.items.map((w) => (w.id === workId ? { ...w, coverUrl } : w))
+            }
+          }
+        })
+      }),
+    [accountId]
+  )
   const [querying, setQuerying] = useState(false)
   const [failure, setFailure] = useState<{ scope: string; range: string; message: string } | null>(null)
   const [retryToken, setRetryToken] = useState(0)
   const [queryRevision, setQueryRevision] = useState(revision)
   const [pendingChanges, setPendingChanges] = useState(false)
   const [selecting, setSelecting] = useState(false)
-  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [exceptions, setExceptions] = useState<Set<string>>(new Set())
+  const [batch, setBatch] = useState<{ token: string; total: number; accountId: string; key: string } | null>(
+    null
+  )
   const scroll = useRef<HTMLDivElement>(null)
   const controls = useRef<HTMLDivElement>(null)
   const toolbar = useRef<HTMLDivElement>(null)
@@ -71,7 +99,23 @@ export function useLibrary(
   const rowHeight = cardWidth * 1.25 + 64
 
   const paginated = mode === 'paged'
+  const libraryKey = JSON.stringify([storageKey, mode])
   const key = JSON.stringify([filter, mode])
+  const all = batch?.key === key ? batch : null
+  const selected = {
+    size: all ? all.total - exceptions.size : exceptions.size,
+    has: (id: string) => !!all !== exceptions.has(id)
+  }
+  const targets = () =>
+    all
+      ? { workIds: [], selection: { token: all.token, count: selected.size, excludeIds: [...exceptions] } }
+      : { workIds: [...exceptions], selection: undefined }
+  useEffect(
+    () => () => {
+      if (batch) void window.mylike.invoke('selectionEnd', { accountId: batch.accountId, token: batch.token })
+    },
+    [batch]
+  )
   const scope = useRef(key)
   scope.current = key
   const restore = restored.current !== storageKey && stored.mode === mode ? stored : null
@@ -85,8 +129,12 @@ export function useLibrary(
   const range = [pageNumber, firstBatch, lastBatch, queryRevision, retryToken].join(':')
   const sameFilter = result?.scope === key ? result : null
   const current = sameFilter && (!paginated || sameFilter.number === pageNumber) ? sameFilter.page : null
-  const page = current ?? (sameFilter ? { ...sameFilter.page, items: [] } : emptyPage)
   const error = failure?.scope === key && failure.range === range ? failure.message : ''
+  // Keep at most the existing virtual window while a new filter or page is loading.
+  // Never use it as the cache or selection source for the new query.
+  const preview =
+    !current && !error && visible && accountId && result?.libraryKey === libraryKey ? result : null
+  const page = current ?? preview?.page ?? (sameFilter ? { ...sameFilter.page, items: [] } : emptyPage)
   const pageCount = lastPage(page.total)
   const append = !paginated && !!sameFilter && pageNumber > sameFilter.number
   const hasMore = !paginated && !!sameFilter && sameFilter.number < pageCount
@@ -96,14 +144,20 @@ export function useLibrary(
 
   const clearSelection = () => {
     selectionSequence.current++
-    setSelected(new Set())
+    setBatch(null)
+    setExceptions(new Set())
     setSelecting(false)
   }
   useLayoutEffect(() => {
     restored.current = storageKey
     setPosition({ scope: key, number: restore?.page ?? 1 })
     setViewport({ scope: key, number: restore?.viewport ?? 1 })
-    savedScroll.current = restore?.scroll ?? 0
+    // Keep a pinned filter bar in place, even when the new result starts at row one.
+    const anchor =
+      preview && scroll.current && controls.current
+        ? Math.min(scroll.current.scrollTop, controls.current.offsetHeight)
+        : 0
+    savedScroll.current = restore?.scroll ?? anchor
     clearSelection()
   }, [key])
   useEffect(() => {
@@ -114,11 +168,15 @@ export function useLibrary(
     }
   }, [revision, accountId])
   useEffect(() => {
+    if (!selected.size && all) {
+      setBatch(null)
+      setExceptions(new Set())
+    }
     if (!selected.size && pendingChanges) {
       setPendingChanges(false)
       setQueryRevision(revision)
     }
-  }, [selected.size, pendingChanges, revision])
+  }, [selected.size, pendingChanges, revision, all])
 
   useEffect(() => {
     if (!visible || !accountId) return
@@ -153,6 +211,7 @@ export function useLibrary(
             return call(
               window.mylike.invoke('query', {
                 ...filter,
+                selectionToken: all?.token,
                 limit: LIBRARY_PAGE_SIZE,
                 offset: (number - 1) * LIBRARY_PAGE_SIZE
               })
@@ -186,6 +245,7 @@ export function useLibrary(
           }
         }
         setResult({
+          libraryKey,
           scope: key,
           number,
           first: firstBatch,
@@ -224,19 +284,28 @@ export function useLibrary(
 
   const persist = useRef<() => void>(() => {})
   persist.current = () => {
-    if (storageKey && current && sameFilter)
-      saveBrowse(storageKey, raw, mode, sameFilter.number, visibleBatch, savedScroll.current)
+    // A tab switch or shutdown may cancel the pending page read. Keep the
+    // requested page, never the number of the temporarily displayed grid.
+    if (storageKey && sameFilter && (current || paginated))
+      saveBrowse(
+        storageKey,
+        raw,
+        mode,
+        paginated ? pageNumber : sameFilter.number,
+        visibleBatch,
+        savedScroll.current
+      )
   }
   useEffect(() => {
     persist.current()
-  }, [visible, key, result, visibleBatch])
+  }, [visible, key, result, visibleBatch, pageNumber])
   useEffect(() => window.mylike.onBeforeQuit(async () => persist.current()), [])
 
   useLayoutEffect(() => {
     const node = scroll.current
     if (!visible || !node) return
     const measure = () => {
-      const width = Math.max(1, node.clientWidth - 48)
+      const width = Math.max(1, grid.current?.clientWidth || node.clientWidth - 48)
       const columns = Math.max(2, Math.floor((width + 18) / 195))
       const cardWidth = (width - (columns - 1) * 18) / columns
       const margin = grid.current ? grid.current.offsetTop : (controls.current?.offsetHeight ?? 0)
@@ -278,7 +347,7 @@ export function useLibrary(
 
   const itemCount = paginated
     ? page.items.length
-    : Math.min(page.total, (sameFilter?.number ?? 0) * LIBRARY_PAGE_SIZE)
+    : Math.min(page.total, (sameFilter?.number ?? preview?.number ?? 0) * LIBRARY_PAGE_SIZE)
   const virtual = useVirtualizer({
     count: Math.ceil(itemCount / columns),
     getScrollElement: () => scroll.current,
@@ -288,23 +357,42 @@ export function useLibrary(
   })
   useLayoutEffect(() => {
     if (visible && current && scroll.current) scroll.current.scrollTop = savedScroll.current
-  }, [visible, key, result, rowHeight])
+  }, [
+    visible,
+    key,
+    result?.scope,
+    result?.first,
+    result?.last,
+    result?.number,
+    result?.revision,
+    result?.retry,
+    rowHeight
+  ])
   useEffect(() => virtual.measure(), [rowHeight, columns, virtual])
 
   const selectMatching = async (invert = false) => {
     if (!accountId) return
     const seq = ++selectionSequence.current
-    const ids = await call(
-      window.mylike.invoke('matchingIds', { ...filter, ...(invert ? { excludeIds: [...selected] } : {}) })
-    )
-    if (seq === selectionSequence.current && scope.current === key) {
-      setSelected(new Set(ids))
-      setSelecting(true)
+    if (all && !invert) {
+      setExceptions(new Set())
+      return
     }
+    if (invert && all) {
+      setBatch(null)
+    } else {
+      const token = await call(window.mylike.invoke('selectionStart', { ...filter, total: page.total }))
+      if (seq !== selectionSequence.current || scope.current !== key) {
+        void window.mylike.invoke('selectionEnd', { accountId, token })
+        return
+      }
+      setBatch({ token, total: page.total, accountId, key })
+      if (!invert) setExceptions(new Set())
+    }
+    setSelecting(true)
   }
   const toggle = (id: string) => {
     selectionSequence.current++
-    setSelected((old) => {
+    setExceptions((old) => {
       const next = new Set(old)
       if (next.has(id)) next.delete(id)
       else next.add(id)
@@ -314,15 +402,22 @@ export function useLibrary(
   const reset = {
     search: '',
     pastPublicationBeforeYear: undefined,
+    publicationOnly: undefined,
     author: undefined,
     mediaType: 'all',
     year: null,
     month: null
   } as const
   return {
+    visible,
     search: raw.author ?? search,
     setSearch: (value: string) =>
-      update({ search: value, author: undefined, pastPublicationBeforeYear: undefined }),
+      update({
+        search: value,
+        author: undefined,
+        pastPublicationBeforeYear: undefined,
+        publicationOnly: undefined
+      }),
     type,
     setType: (value: Filter['mediaType']) => update({ mediaType: value }),
     year,
@@ -330,18 +425,22 @@ export function useLibrary(
       update({ year: value, ...(value === 'unknown' ? { month: null } : {}) }),
     setMonth: (value: Filter['month']) => update({ month: value }),
     sort,
+    watched,
+    ignoreDate,
     setSort: (value: Filter['sort']) => update({ sort: value }),
     folderId,
     setFolderId: (value: string | null) =>
       update({ folderId: value, author: undefined, year: null, month: null }),
     page,
+    previewing: !!preview,
     pageNumber,
     pageCount,
     paginated,
     goToPage: (number: number) => {
       if (!Number.isInteger(number)) return
       const next = Math.max(1, Math.min(number, pageCount))
-      if (next !== pageNumber) savedScroll.current = 0
+      if (next !== pageNumber)
+        savedScroll.current = Math.min(scroll.current?.scrollTop ?? 0, controls.current?.offsetHeight ?? 0)
       setPosition({ scope: key, number: next })
     },
     querying: loading && !append && (paginated || !current),
@@ -361,8 +460,13 @@ export function useLibrary(
       clearSelection()
       savedScroll.current = 0
     },
+    indexOf: (id: string) => {
+      if (preview) return undefined
+      const index = page.items.findIndex((item) => item.id === id)
+      return index < 0 ? undefined : ((sameFilter?.first ?? 1) - 1) * LIBRARY_PAGE_SIZE + index
+    },
     rowItems: (row: number) => {
-      const start = paginated ? 0 : ((sameFilter?.first ?? 1) - 1) * LIBRARY_PAGE_SIZE
+      const start = paginated ? 0 : ((sameFilter?.first ?? preview?.first ?? 1) - 1) * LIBRARY_PAGE_SIZE
       const index = row * columns
       return Array.from(
         { length: Math.min(columns, itemCount - index) },
@@ -384,14 +488,20 @@ export function useLibrary(
       enabled: selecting,
       enable: () => setSelecting(true),
       ids: selected,
-      firstForRemote: () =>
-        call(window.mylike.invoke('matchingIds', { ...filter, selectedIds: [...selected] })),
+      targets,
+      firstForRemote: () => call(window.mylike.invoke('matchingIds', { ...filter, ...targets() })),
       all: () => selectMatching(),
       invert: () => selectMatching(true),
       toggle,
       add: (ids: string[]) => {
         selectionSequence.current++
-        setSelected((old) => new Set([...old, ...ids]))
+        setExceptions((old) => {
+          const next = new Set(old)
+          for (const id of ids)
+            if (all) next.delete(id)
+            else next.add(id)
+          return next
+        })
       },
       clear: clearSelection
     }

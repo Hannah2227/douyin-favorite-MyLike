@@ -1,73 +1,56 @@
+import { MAX_PAGE_REQUESTS } from '../collection-policy'
 import {
   hasAccountLocalLibrary,
   localLibrarySchema,
   LocalLibraryStore,
+  watchedFolder,
   shareLocalLibrary
 } from './local-library'
 import { configureTemporaryStorage, recoverableYearFailure, sqliteFailure } from './sqlite-policy'
 import { FavoritesStore, favoritesMigration } from './favorites'
-import { likedOrderJoin, likedOrderSchema, likedOrderSort, recordLikedOrder } from './liked-order'
-import {
-  encodeMobileLibrary,
-  MAX_MOBILE_EXPORT_ITEMS,
-  type MobileExportFolder,
-  type MobileExportRow
-} from './mobile-library'
+import { likedOrderSchema, recordLikedOrder } from './liked-order'
 import { FavoriteState, favoriteStateSchema } from './favorite-state'
 import { RuntimeEventsStore } from './runtime-events'
 import { purgeAccountRows, purgeAccountBackups } from './account-purge'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync, renameSync, unlinkSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
-import type { Account, CollectionTask, Filter, Query } from '../../shared/contracts'
+import { migrationBackup } from './migration-backup'
+import { dirname } from 'node:path'
+import type { Account, CollectionTask, Query, Filter } from '../../shared/contracts'
 import { MAX_BATCH_SIZE, MAX_LIBRARY_YEAR, MIN_LIBRARY_YEAR } from '../../shared/contracts'
 import type { Inputs, Replies } from './protocol'
 import { AppError } from '../errors'
-import { PlaybackStore } from './playback'
+import { PlaybackStore, migratePlaybackSources, queueTable } from './playback'
 import { UnlikeStore } from './unlike'
 import { appPreferencesSchema } from '../../shared/preferences'
 
-const publicationYear = "CAST(strftime('%Y',w.publishedAt,'unixepoch','localtime') AS INTEGER)"
-const publicationMonth = "CAST(strftime('%m',w.publishedAt,'unixepoch','localtime') AS INTEGER)"
-const publicationDay = "CAST(strftime('%d',w.publishedAt,'unixepoch','localtime') AS INTEGER)"
-const supportedPublicationYear = `${publicationYear} BETWEEN ${MIN_LIBRARY_YEAR} AND ${MAX_LIBRARY_YEAR}`
-
-function publicationSearch(search: string, beforeYear: number | undefined) {
-  const match = /^(\d{4}|\*)\/(\d{1,2}|\*)\/(\d{1,2}|\*)$/.exec(search.trim())
-  if (!match) return null
-  const [year, month, day] = match.slice(1).map((part) => (part === '*' ? null : Number(part))) as [
-    number | null,
-    number | null,
-    number | null
-  ]
-  if (year !== null && (year < MIN_LIBRARY_YEAR || year > MAX_LIBRARY_YEAR)) return null
-  if (month !== null && (month < 1 || month > 12)) return null
-  const lastDay = month === null ? 31 : new Date(Date.UTC(year ?? 2000, month, 0)).getUTCDate()
-  if (day !== null && (day < 1 || day > lastDay)) return null
-
-  const clauses = [supportedPublicationYear]
-  const params: number[] = []
-  for (const [column, value] of [
-    [publicationYear, year],
-    [publicationMonth, month],
-    [publicationDay, day]
-  ] as const) {
-    if (value === null) continue
-    clauses.push(`${column}=?`)
-    params.push(value)
-  }
-  if (beforeYear !== undefined) {
-    clauses.push('w.publishedAt<?')
-    params.push(new Date(beforeYear, 0, 1).getTime() / 1000)
-  }
-  return { clause: `(${clauses.join(' AND ')})`, params }
-}
+import { BatchSelections } from './batch-selections'
+import { beforeLibraryWrite } from './library-change'
+import { libraryFilter, publicationYear, publishedWindow } from './library-filter'
+// These operations may change membership, sort keys or shared work metadata.
+// Freeze any unfinished playback order before changing its source.
+const libraryWrites = new Set<keyof Inputs>([
+  'savePage',
+  'saveCollectionPage',
+  'favoriteConfirm',
+  'favoritesSave',
+  'localAdd',
+  'localRemove',
+  'localTransfer',
+  'localFolderChange',
+  'removeAccount',
+  'unlikeFinish',
+  'unlikeResolve'
+])
 
 export class Store {
+  private pageStats?: { key: string; total: number; unrankedLikes?: number }
+  private yearStats?: { key: string; years: number[] }
+  private dataVersion?: number
+  private overview?: Omit<Replies['libraryOverview'], 'anniversary'>
   private readonly db: DatabaseSync
   private readonly events: RuntimeEventsStore
   private readonly favorites: FavoritesStore
+  private readonly selections: BatchSelections
   private readonly playback: PlaybackStore
   private readonly local: LocalLibraryStore
   private readonly unlike: UnlikeStore
@@ -81,9 +64,9 @@ export class Store {
       if (version.user_version > 7) throw new Error('Database version is newer than this application')
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
       if (version.user_version > 0 && version.user_version < 6) {
-        this.backup('before-v6')
+        migrationBackup(this.db, this.file, 'before-v6')
       }
-      if (version.user_version === 6) this.backup('before-v7')
+      if (version.user_version === 6) migrationBackup(this.db, this.file, 'before-v7')
       if (!version.user_version)
         this.db.exec(`
       BEGIN IMMEDIATE;
@@ -121,7 +104,7 @@ export class Store {
       if (version.user_version < 4)
         this.db.exec(`
         BEGIN IMMEDIATE;
-        CREATE TABLE playback_queues(id TEXT PRIMARY KEY,accountId TEXT NOT NULL UNIQUE REFERENCES accounts(id),mode TEXT NOT NULL,currentIndex INTEGER NOT NULL,total INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0,seconds REAL NOT NULL DEFAULT 0,slide INTEGER NOT NULL DEFAULT 0,musicSeconds REAL NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0,progressSequence INTEGER NOT NULL DEFAULT 0,updatedAt INTEGER NOT NULL);
+        ${queueTable('playback_queues')};
         CREATE TABLE playback_items(queueId TEXT NOT NULL REFERENCES playback_queues(id) ON DELETE CASCADE,position INTEGER NOT NULL,workId TEXT NOT NULL REFERENCES works(id),PRIMARY KEY(queueId,position));
         CREATE INDEX playback_items_work ON playback_items(workId);
         PRAGMA user_version=4;
@@ -145,17 +128,21 @@ export class Store {
         this.db.exec(
           "BEGIN IMMEDIATE; ALTER TABLE unlike_tasks ADD COLUMN source TEXT NOT NULL DEFAULT 'likes' CHECK(source IN ('likes','favorites')); PRAGMA user_version=7; COMMIT;"
         )
+      migratePlaybackSources(this.db, this.file, version.user_version === 7)
       const legacyLocal = hasAccountLocalLibrary(this.db)
       if (
         legacyLocal &&
         (this.db.prepare('SELECT 1 FROM local_folders LIMIT 1').get() ||
           this.db.prepare('SELECT 1 FROM local_items LIMIT 1').get())
       )
-        this.backup('before-shared-local-library')
+        migrationBackup(this.db, this.file, 'before-shared-local-library')
       this.transaction(() => {
         this.db.exec(favoriteStateSchema + likedOrderSchema)
         if (legacyLocal) shareLocalLibrary(this.db)
         else this.db.exec(localLibrarySchema)
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('local_members') WHERE name='watchRank'").get())
+          this.db.exec('ALTER TABLE local_members ADD COLUMN watchRank INTEGER')
+        this.db.exec('CREATE INDEX IF NOT EXISTS local_members_recent ON local_members(folderId,watchRank)')
       })
       const favoriteState = new FavoriteState(this.db)
       const favoriteTasks = this.db.prepare('SELECT id FROM saved_tasks').all()
@@ -183,11 +170,13 @@ export class Store {
           "UPDATE collection_tasks SET status='paused',reason='应用退出或中断；可继续已保存进度。',errorCode='INTERRUPTED',updatedAt=? WHERE status='running'"
         )
         .run(Date.now())
-      this.playback = new PlaybackStore(this.db, this.filter.bind(this), this.transaction.bind(this))
-      this.local = new LocalLibraryStore(this.db)
+      this.selections = new BatchSelections(this.db)
+      this.playback = new PlaybackStore(this.db, this.selections, this.transaction.bind(this))
+      this.local = new LocalLibraryStore(this.db, this.selections)
       if (this.local.hasUnfiled()) {
         try {
-          this.backup('before-local-folder-cleanup')
+          migrationBackup(this.db, this.file, 'before-local-folder-cleanup')
+          this.playback.freeze((filter) => filter.source === 'local')
           this.transaction(() => this.local.clearUnfiled())
         } catch {
           // Keep the previous records if a consistent backup or cleanup cannot be written.
@@ -210,24 +199,6 @@ export class Store {
       this.db.close()
       throw error
     }
-  }
-  private backup(reason: string): string {
-    const backups = join(dirname(this.file), 'backups')
-    mkdirSync(backups, { recursive: true })
-    // Includes committed WAL contents, unlike copying only the DB file.
-    const fileName = `${reason}-${Date.now()}-${randomUUID()}.sqlite`
-    const temporary = join(backups, `${fileName}.tmp`)
-    try {
-      this.db.prepare('VACUUM INTO ?').run(temporary)
-      renameSync(temporary, join(backups, fileName))
-    } finally {
-      try {
-        unlinkSync(temporary)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      }
-    }
-    return fileName
   }
   private account(id: string): Account {
     const row = this.db.prepare('SELECT * FROM accounts WHERE id=?').get(id) as unknown as Account | undefined
@@ -322,6 +293,22 @@ export class Store {
           ? this.favorites.task(accountId!, (input as { mode?: 'sync' | 'update' }).mode)
           : this.unlike.call('unlikeTask', { accountId: accountId! })
     const before = kind ? task() : null
+    // Folder creation can change the dashboard without changing any list.
+    if (method === 'favoriteRememberFolder' || (libraryWrites.has(method) && !method.startsWith('local')))
+      this.overview = undefined
+    if (libraryWrites.has(method)) {
+      this.pageStats = this.yearStats = undefined
+      if (method === 'removeAccount' && accountId) this.selections.end(accountId)
+      beforeLibraryWrite(
+        this.db,
+        (affected) => {
+          this.playback.freeze(affected)
+          this.selections.freeze(affected)
+        },
+        method,
+        input
+      )
+    }
     const result = this.dispatch(method, input) as Replies[K]
     if (kind && accountId) {
       try {
@@ -416,26 +403,19 @@ export class Store {
         }
       }
       case 'windowState': {
+        const key = input.small ? 'smallWindow' : 'window'
         if (input.state) {
           this.db
-            .prepare(
-              "INSERT INTO settings VALUES('window',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-            )
-            .run(JSON.stringify(input.state))
+            .prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+            .run(key, JSON.stringify(input.state))
           return input.state
         }
-        const value = this.db.prepare("SELECT value FROM settings WHERE key='window'").get()?.value
+        const value = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value
         try {
           return value ? JSON.parse(String(value)) : null
         } catch {
           return null
         }
-      }
-      case 'checkDatabase': {
-        const integrity = this.db.prepare('PRAGMA quick_check').all()
-        const references = this.db.prepare('PRAGMA foreign_key_check').all()
-        const issues = integrity.filter((row) => row.quick_check !== 'ok').length + references.length
-        return { ok: issues === 0, issues, checkedAt: Date.now() }
       }
       case 'favoritesTask':
         return this.favorites.task(input.accountId, input.mode)
@@ -464,6 +444,41 @@ export class Store {
         )
       case 'favoritesSave':
         return this.favorites.save(input)
+      case 'activeAccount':
+        return (
+          this.db
+            .prepare(
+              "SELECT * FROM accounts ORDER BY (id=(SELECT value FROM settings WHERE key='activeAccount')) DESC,createdAt,id LIMIT 1"
+            )
+            .get() ?? null
+        )
+      case 'appSnapshot': {
+        // One message to the worker, with no other worker writes between reads.
+        const accounts = this.call('accounts', undefined)
+        const active = this.call('setting', { key: 'activeAccount' })
+        const activeAccountId = accounts.find((a) => a.id === active)?.id ?? accounts[0]?.id ?? null
+        const scope = activeAccountId ? { accountId: activeAccountId } : null
+        const watched = this.db
+          .prepare('SELECT f.id,f.title FROM local_watched_folder s JOIN local_folders f ON f.id=s.folderId')
+          .get()
+        return {
+          accounts,
+          activeAccountId,
+          theme: this.call('setting', { key: 'theme' }),
+          favorites: scope ? this.call('favoritesTask', scope) : null,
+          favoritesUpdate: scope ? this.call('favoritesTask', { ...scope, mode: 'update' }) : null,
+          collection: scope ? this.call('collection', scope) : null,
+          unlike: scope ? this.call('unlikeTask', scope) : null,
+          unlikeUnknown: scope ? this.unlike.unknownCount(scope.accountId) : 0,
+          playback: scope ? this.call('queueState', scope) : null,
+          resumePoints: scope ? this.playback.resumePoints(scope.accountId) : {},
+          excludeWatched: this.call('setting', { key: 'excludeWatched' }) === '1',
+          watchedFolderId: watched ? String(watched.id) : null,
+          watchedTitle: watched ? String(watched.title) : null,
+          playbackPreferences: this.call('playbackPreferences', {}),
+          appPreferences: this.call('appPreferences', {})
+        } satisfies Replies['appSnapshot']
+      }
       case 'accounts':
         return this.db.prepare('SELECT * FROM accounts ORDER BY createdAt, id').all()
       case 'createAccount': {
@@ -497,8 +512,6 @@ export class Store {
         this.account(input.accountId)
         this.db.prepare('UPDATE accounts SET lastVerifiedAt=NULL WHERE id=?').run(input.accountId)
         return null
-      case 'backup':
-        return { fileName: this.backup(input.reason) }
       case 'removeAccount': {
         this.account(input.accountId)
         purgeAccountBackups(dirname(this.file), input.accountId)
@@ -619,7 +632,7 @@ export class Store {
             throw new AppError('CANCELLED', '任务已暂停或断点已变化，本页未保存。')
           if (
             !cursors.length ||
-            cursors.length > 6 ||
+            cursors.length > MAX_PAGE_REQUESTS ||
             cursors[0] !== anchor ||
             cursors.at(-1) !== input.requestCursor ||
             new Set(cursors).size !== cursors.length ||
@@ -721,92 +734,138 @@ export class Store {
       }
       case 'query':
         return this.query(input)
-      case 'mobileLibraryExport': {
-        const account = this.account(input.accountId)
-        if (input.source === 'favorites') {
-          const rows = this.db
-            .prepare(
-              `SELECT w.id,w.title,w.author,w.publishedAt,w.mediaType,w.isLive,w.coverUrl
-               FROM saved_items a JOIN works w ON w.id=a.workId
-               WHERE a.accountId=? ORDER BY w.publishedAt DESC,w.id DESC LIMIT ?`
-            )
-            .all(input.accountId, MAX_MOBILE_EXPORT_ITEMS + 1) as unknown as MobileExportRow[]
-          return {
-            text: encodeMobileLibrary(rows, account.name, this.mobileFavoriteFolders(input.accountId)),
-            count: rows.length
-          }
-        }
-        const rows = this.db
+      case 'mobileLibraryCount':
+        return this.db
           .prepare(
-            `SELECT w.id,w.title,w.author,w.publishedAt,w.mediaType,w.isLive,w.coverUrl
-             FROM account_items a JOIN works w ON w.id=a.workId ${likedOrderJoin}
-             WHERE a.accountId=? ${likedOrderSort} LIMIT ?`
+            `SELECT count(*) AS n FROM ${input.source === 'favorites' ? 'saved_items' : 'account_items'} WHERE accountId=?`
           )
-          .all(input.accountId, MAX_MOBILE_EXPORT_ITEMS + 1) as unknown as MobileExportRow[]
-        return { text: encodeMobileLibrary(rows, account.name), count: rows.length }
-      }
+          .get(input.accountId)!.n
+      case 'favoriteCount':
+        return this.db
+          .prepare('SELECT count(*) AS n FROM saved_items WHERE accountId=?')
+          .get(input.accountId)!.n
       case 'libraryOverview': {
         this.account(input.accountId)
-        const scope = this.filter({
-          accountId: input.accountId,
-          search: '',
-          mediaType: 'all',
-          year: null,
-          month: null,
-          sort: 'published',
-          source: 'all'
-        })
-        const counts = this.db
+        this.checkDataVersion()
+        if (this.overview && this.overview.accountId === input.accountId)
+          return { ...this.overview, anniversary: this.anniversary(this.overview) }
+        // Count favorites only when not in likes. The daily grouping below also
+        // supplies the liked part of the hero totals in the same scan.
+        const extra = this.db
           .prepare(
-            `SELECT count(*) AS total,coalesce(sum(w.mediaType='video'),0) AS videos,coalesce(sum(w.mediaType='gallery'),0) AS galleries,coalesce(sum(w.mediaType='gallery' AND w.isLive=1),0) AS live ${scope.from}`
+            `SELECT count(*) AS total, count(*) FILTER (WHERE w.mediaType='gallery') AS galleries,
+              count(*) FILTER (WHERE w.mediaType='gallery' AND w.isLive=1) AS live
+             FROM saved_items s JOIN works w ON w.id=s.workId
+             WHERE s.accountId=? AND NOT EXISTS(
+               SELECT 1 FROM account_items a WHERE a.accountId=s.accountId AND a.workId=s.workId
+             )`
           )
-          .get(...scope.params)!
+          .get(input.accountId)!
         const sources = this.db
           .prepare(
-            `SELECT
-          (SELECT count(*) FROM account_items WHERE accountId=?) AS likes,
-          (SELECT count(*) FROM saved_items WHERE accountId=?) AS favorites,
-          (SELECT count(*) FROM account_items a JOIN saved_items s ON a.accountId=s.accountId AND a.workId=s.workId WHERE a.accountId=?) AS overlap,
-          (SELECT count(*) FROM saved_folders WHERE accountId=?) AS folders`
+            `SELECT (SELECT count(*) FROM saved_items WHERE accountId=?) AS favorites,
+                  (SELECT count(*) FROM saved_folders WHERE accountId=?) AS folders`
           )
-          .get(input.accountId, input.accountId, input.accountId, input.accountId)!
+          .get(input.accountId, input.accountId)!
         const likes = 'FROM account_items a JOIN works w ON w.id=a.workId WHERE a.accountId=?'
         const datedCounts = this.db
           .prepare(
-            `SELECT CASE WHEN ${supportedPublicationYear} THEN ${publicationYear} END AS year,
-            CASE WHEN ${supportedPublicationYear} THEN ${publicationMonth} END AS month,
-            count(*) AS count ${likes} GROUP BY year,month ORDER BY year DESC,month`
+            `SELECT CAST(strftime('%Y%m',w.publishedAt,'unixepoch','localtime') AS INTEGER) AS ym,
+              count(*) AS count, count(*) FILTER (WHERE w.mediaType='gallery') AS galleries,
+              count(*) FILTER (WHERE w.mediaType='gallery' AND w.isLive=1) AS live
+             ${likes} GROUP BY ym`
           )
-          .all(input.accountId)
+          .iterate(input.accountId)
         const yearCounts = new Map<number | null, number>()
-        const months = []
+        const months: Replies['libraryOverview']['months'] = []
+        let liked = 0,
+          galleries = Number(extra.galleries),
+          live = Number(extra.live)
         for (const row of datedCounts) {
-          const year = row.year === null ? null : Number(row.year)
+          const ym = Number(row.ym)
+          const y = Math.floor(ym / 100)
+          const year = y >= MIN_LIBRARY_YEAR && y <= MAX_LIBRARY_YEAR ? y : null
           const count = Number(row.count)
+          liked += count
+          galleries += Number(row.galleries)
+          live += Number(row.live)
           yearCounts.set(year, (yearCounts.get(year) ?? 0) + count)
-          if (year !== null) months.push({ year, month: Number(row.month), count })
+          if (year === null) continue
+          months.push({ year, month: ym % 100, count })
         }
-        const years = Array.from(yearCounts, ([year, count]) => ({ year, count }))
+        const total = liked + Number(extra.total)
+        const counts = {
+          total,
+          videos: total - galleries,
+          galleries,
+          live,
+          likes: liked,
+          overlap: Number(sources.favorites) - Number(extra.total)
+        }
+        const years = Array.from(yearCounts, ([year, count]) => ({ year, count })).sort(
+          (a, b) => Number(b.year) - Number(a.year)
+        )
+        months.sort((a, b) => b.year - a.year || a.month - b.month)
         const authors = this.db
           .prepare(
             `SELECT trim(w.author) AS nickname,count(*) AS count ${likes}
              AND trim(w.author)<>'' GROUP BY nickname ORDER BY count DESC,nickname ASC LIMIT 60`
           )
           .all(input.accountId)
-        return {
+        const overview = {
           accountId: input.accountId,
           ...counts,
           ...sources,
           years,
           months,
-          authors,
-          anniversary: this.anniversary(input.accountId)
-        }
+          authors
+        } as Omit<Replies['libraryOverview'], 'anniversary'>
+        const anniversary = this.anniversary(overview)
+        this.overview = overview
+        return { ...overview, anniversary }
       }
       case 'localFolders':
         return this.local.folders(input)
       case 'localStatus':
         return this.local.status(input)
+      case 'queueWatched': {
+        const queue = this.playback.call('queueState', { accountId: input.accountId })
+        if (
+          !queue ||
+          queue.completed ||
+          queue.queueId !== input.queueId ||
+          queue.revision !== input.revision ||
+          queue.work.id !== input.workId
+        )
+          throw new AppError('QUEUE_CHANGED', '播放目标已改变。')
+        const folderId = watchedFolder(this.db)
+        if (!folderId) return false
+        const latest = this.db
+          .prepare(
+            'SELECT workId,watchRank FROM local_members WHERE folderId=? ORDER BY watchRank DESC,rowid DESC LIMIT 1'
+          )
+          .get(folderId)
+        if (latest && latest.workId === input.workId && latest.watchRank != null) return false
+        const exists = !!this.db
+          .prepare('SELECT 1 FROM local_members WHERE folderId=? AND workId=?')
+          .get(folderId, input.workId)
+        // A replay changes only the order of recent views, not membership.
+        const affected = (f: Filter) =>
+          f.source === 'local' &&
+          (!f.folderId || f.folderId === folderId) &&
+          (!exists || f.sort === 'watched')
+        this.playback.freeze(affected)
+        this.selections.freeze(affected)
+        this.transaction(() => {
+          if (!exists)
+            this.local.add({ accountId: input.accountId, workIds: [input.workId], folderIds: [folderId] })
+          this.db
+            .prepare('UPDATE local_members SET watchRank=? WHERE folderId=? AND workId=?')
+            .run(Number(latest?.watchRank ?? 0) + 1, folderId, input.workId)
+        })
+        if (!exists) this.pageStats = this.yearStats = undefined
+        return true
+      }
       case 'localFolderChange':
         return this.transaction(() => this.local.changeFolder(input))
       case 'localAdd':
@@ -815,35 +874,36 @@ export class Store {
         return this.transaction(() => this.local.transfer(input))
       case 'localRemove':
         return this.transaction(() => this.local.remove(input))
+      case 'selectionStart':
+        this.account(input.accountId)
+        return this.selections.start(input)
+      case 'selectionEnd':
+        return this.selections.end(input.accountId, input.token)
       case 'matchingIds': {
         this.account(input.accountId)
-        const { from, params, order } = this.filter(input)
+        const { from, params, order } = input.selection
+          ? this.selections.scope(input.accountId, input.selection, input.source ?? 'likes', true)
+          : libraryFilter(input)
         let selection = ''
         if (input.selectedIds || input.excludeIds?.length) {
           selection = input.selectedIds ? ' AND w.id IN' : ' AND w.id NOT IN'
           selection += ' (SELECT value FROM json_each(?))'
           params.push(JSON.stringify(input.selectedIds ?? input.excludeIds))
         }
-        const limit = input.selectedIds ? ' LIMIT ' + MAX_BATCH_SIZE : ''
+        const selected = input.selectedIds ? new Set(input.selectedIds).size : undefined
+        const expected = input.selection?.count ?? selected
+        const limit = expected !== undefined ? ' LIMIT ' + MAX_BATCH_SIZE : ''
+        // Explicit picks have no snapshot. Validate all IDs before truncating.
+        if (
+          selected !== undefined &&
+          selected > MAX_BATCH_SIZE &&
+          this.db.prepare(`SELECT count(*) AS n ${from}${selection}`).get(...params)?.n !== selected
+        )
+          throw new AppError('WORK_NOT_FOUND', '内容已变化，请退出选择后重新选择。')
         const rows = this.db.prepare(`SELECT w.id ${from}${selection} ${order}${limit}`).all(...params)
+        if (expected !== undefined && rows.length !== Math.min(expected, MAX_BATCH_SIZE))
+          throw new AppError('WORK_NOT_FOUND', '内容已变化，请退出选择后重新选择。')
         return rows.map((row) => String(row.id))
-      }
-      case 'deleteLocal': {
-        this.account(input.accountId)
-        const ids = [...new Set<string>(input.workIds)]
-        if (ids.length >= 20) this.backup('before-local-delete')
-        return this.transaction(() => {
-          const remove = this.db.prepare('DELETE FROM account_items WHERE accountId=? AND workId=?')
-          const orphan = this.db.prepare(
-            'DELETE FROM works WHERE id=? AND NOT EXISTS(SELECT 1 FROM account_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM playback_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM saved_items WHERE workId=?) AND NOT EXISTS(SELECT 1 FROM local_items WHERE workId=works.id)'
-          )
-          let removed = 0
-          for (const id of ids) {
-            removed += Number(remove.run(input.accountId, id).changes)
-            orphan.run(id, id, id, id)
-          }
-          return { removed }
-        })
       }
       case 'sqliteVersion':
         return (this.db.prepare('SELECT sqlite_version() AS version').get() as { version: string }).version
@@ -877,123 +937,34 @@ export class Store {
         return this.unlike.call(method, input)
     }
   }
-  private filter(query: Filter): {
-    from: string
-    params: (string | number)[]
-    order: string
-    liked: boolean
-  } {
-    const local = query.source === 'local'
-    const clauses = local ? [] : ['a.accountId=?']
-    const params: (string | number)[] = local ? [] : [query.accountId]
-    if (query.search) {
-      const date = publicationSearch(query.search, query.pastPublicationBeforeYear)
-      if (date && query.pastPublicationBeforeYear !== undefined) {
-        clauses.push(date.clause)
-        params.push(...date.params)
-      } else {
-        const text = 'instr(lower(w.title),lower(?))>0 OR instr(lower(w.author),lower(?))>0'
-        clauses.push(date ? `(${text} OR ${date.clause})` : `(${text})`)
-        params.push(query.search, query.search, ...(date?.params ?? []))
-      }
-    }
-    if (query.author) {
-      clauses.push('trim(w.author)=?')
-      params.push(query.author)
-    }
-    if (query.mediaType !== 'all') {
-      clauses.push('w.mediaType=?')
-      params.push(query.mediaType)
-    }
-    if (query.year === 'unknown') {
-      clauses.push(`(${supportedPublicationYear}) IS NOT TRUE`)
-    } else if (query.year !== null) {
-      clauses.push('w.publishedAt>=? AND w.publishedAt<?')
-      params.push(
-        new Date(query.year, query.month ? query.month - 1 : 0, 1).getTime() / 1000,
-        new Date(query.year + (query.month ? 0 : 1), query.month ?? 0, 1).getTime() / 1000
-      )
-    } else if (query.month) {
-      clauses.push(`${publicationMonth}=?`)
-      params.push(query.month)
-    }
-    if (query.folderId) {
-      if (query.source !== 'favorites' && query.source !== 'local')
-        throw new AppError('INVALID_INPUT', '收藏夹筛选需要收藏来源。')
-      clauses.push(
-        `EXISTS(SELECT 1 FROM ${local ? 'local_members' : 'saved_members'} m WHERE m.workId=w.id AND m.folderId=?${local ? '' : ' AND m.accountId=a.accountId'})`
-      )
-      params.push(query.folderId)
-    }
-    const table =
-      query.source === 'favorites'
-        ? 'saved_items'
-        : query.source === 'local'
-          ? 'local_items'
-          : query.source === 'all'
-            ? '(SELECT accountId,workId,max(firstSeen) AS firstSeen FROM (SELECT accountId,workId,firstSeen FROM account_items UNION ALL SELECT accountId,workId,firstSeen FROM saved_items) GROUP BY accountId,workId)'
-            : 'account_items'
-    const liked = query.sort === 'liked' && (!query.source || query.source === 'likes')
-    const from = `FROM works w JOIN ${table} a ON a.workId=w.id ${liked ? likedOrderJoin : ''} WHERE ${clauses.join(' AND ') || '1=1'}`
-    return {
-      from,
-      params,
-      liked,
-      order: liked
-        ? likedOrderSort
-        : query.sort === 'collected'
-          ? 'ORDER BY a.firstSeen DESC,w.id DESC'
-          : 'ORDER BY w.publishedAt DESC,w.id DESC'
-    }
-  }
-  private anniversary(accountId: string): Replies['libraryOverview']['anniversary'] {
+  private anniversary({
+    accountId,
+    months
+  }: Pick<Replies['libraryOverview'], 'accountId' | 'months'>): Replies['libraryOverview']['anniversary'] {
     const now = new Date()
     const beforeYear = now.getFullYear()
     const month = String(now.getMonth() + 1).padStart(2, '0')
     const day = String(now.getDate()).padStart(2, '0')
     const search = `*/${month}/${day}`
-    const { from, params } = this.filter({
-      accountId,
-      search,
-      pastPublicationBeforeYear: beforeYear,
-      source: 'likes',
-      mediaType: 'all',
-      year: null,
-      month: null,
-      sort: 'published'
-    })
-    const items = this.db
-      .prepare(
-        `SELECT id,title,publishedAt,coverUrl,mediaType,isLive FROM (
-          SELECT w.id,w.title,w.publishedAt,w.coverUrl,w.mediaType,w.isLive,
-            row_number() OVER (PARTITION BY ${publicationYear} ORDER BY w.publishedAt DESC,w.id DESC) AS yearRank
-          ${from}
-        ) ORDER BY yearRank,publishedAt DESC,id DESC LIMIT 5`
-      )
-      .all(...params) as (Omit<Replies['libraryOverview']['anniversary']['items'][number], 'isLive'> & {
-      isLive: number
-    })[]
-    return { search, beforeYear, items: items.map((item) => ({ ...item, isLive: !!item.isLive })) }
-  }
-  private mobileFavoriteFolders(accountId: string): MobileExportFolder[] {
-    const folders = new Map<string, MobileExportFolder>()
-    const rows = this.db
-      .prepare(
-        `SELECT f.id,f.title,m.workId
-       FROM saved_folders f LEFT JOIN saved_members m ON m.accountId=f.accountId AND m.folderId=f.id
-       WHERE f.accountId=? ORDER BY f.title,f.id,m.workId`
-      )
-      .iterate(accountId) as Iterable<{ id: string; title: string; workId: string | null }>
-    for (const { id, title, workId } of rows) {
-      let folder = folders.get(id)
-      if (!folder) {
-        const key = createHash('sha256').update(accountId).update('\0').update(id).digest('hex')
-        folder = { id: key, title, workIds: [] }
-        folders.set(id, folder)
-      }
-      if (workId !== null) folder.workIds.push(workId)
+    // Re-read only this day's candidates, so midnight and refreshed covers need no aggregate rebuild.
+    // Newest years first, then the second work in each year, etc.
+    const dated = this.db.prepare(`SELECT w.id,w.title,w.publishedAt,w.coverUrl,w.mediaType,w.isLive
+      FROM works w CROSS JOIN account_items a ON a.workId=w.id
+      WHERE a.accountId=? AND w.publishedAt>=? AND w.publishedAt<?
+      ORDER BY w.publishedAt DESC,w.id DESC LIMIT 5`)
+    type Item = Replies['libraryOverview']['anniversary']['items'][number]
+    const ranks: Item[][] = [[], [], [], [], []]
+    for (const entry of months) {
+      if (entry.year >= beforeYear || entry.month !== now.getMonth() + 1) continue
+      const start = new Date(entry.year, now.getMonth(), now.getDate())
+      if (start.getMonth() !== now.getMonth()) continue
+      const end = new Date(entry.year, now.getMonth(), now.getDate() + 1)
+      const rows = dated.all(accountId, start.getTime() / 1000, end.getTime() / 1000)
+      rows.forEach((row, i) => ranks[i]!.push({ ...row, isLive: !!row.isLive } as Item))
+      if (ranks[0]!.length === 5) break
     }
-    return [...folders.values()]
+    const items = ranks.flat().slice(0, 5)
+    return { search, beforeYear, items }
   }
   recordStorageFailure(accountId: unknown, method: string, error: unknown): void {
     const failure = sqliteFailure(error)
@@ -1015,19 +986,62 @@ export class Store {
       console.error('[MyLike:database] Diagnostic could not be saved.', diagnostic)
     }
   }
+  private checkDataVersion() {
+    // The worker owns writes. Also detect updates from a separate SQLite connection.
+    const version = Number(this.db.prepare('PRAGMA data_version').get()!.data_version)
+    if (version !== this.dataVersion) {
+      this.pageStats = this.yearStats = undefined
+      this.overview = undefined
+      this.dataVersion = version
+    }
+  }
   private query(query: Query): Replies['query'] {
-    const { from, params, order, liked } = this.filter(query)
-    const counts = this.db
-      .prepare(`SELECT count(*) AS n${liked ? ',count(l.workId) AS ranked' : ''} ${from}`)
-      .get(...params) as { n: number; ranked?: number }
-    const total = counts.n
-    const orderInfo = counts.ranked === undefined ? {} : { unrankedLikes: total - counts.ranked }
-    const items = this.db
-      .prepare(`SELECT w.* ${from} ${order} LIMIT ? OFFSET ?`)
-      .all(...params, query.limit, query.offset)
-      .map((row) => ({ ...row, isLive: !!row.isLive }))
+    this.checkDataVersion()
+    const scope = query.selectionToken
+      ? this.selections.page(query.accountId, query.selectionToken, query.source ?? 'likes')
+      : libraryFilter(query)
+    const { from, countFrom, params, liked } = scope
+    const key = JSON.stringify([from, params])
+    if (this.pageStats?.key !== key) {
+      const counts = this.db
+        .prepare(`SELECT count(*) AS n${liked ? ',count(l.workId) AS ranked' : ''} ${countFrom}`)
+        .get(...params) as { n: number; ranked?: number }
+      this.pageStats = {
+        key,
+        total: counts.n,
+        ...(liked ? { unrankedLikes: counts.n - counts.ranked! } : {})
+      }
+    }
+    const { total, unrankedLikes } = this.pageStats
+    const orderInfo = unrankedLikes === undefined ? {} : { unrankedLikes }
+    // On broad published lists scan the existing publication index from the
+    // nearer end. Narrow scopes should start from account/folder membership.
+    const { take, backwards, scan, sort, skip } = publishedWindow(
+      this.db,
+      scope,
+      total,
+      query.offset,
+      query.limit
+    )
+    // Do not sort captions or CDN URLs for rows discarded by OFFSET.
+    const items = take
+      ? this.db
+          .prepare(
+            `SELECT w.* FROM (
+      SELECT id,row_number() OVER () AS pos FROM (SELECT w.id ${scan} ${sort} LIMIT ? OFFSET ?)
+    ) page CROSS JOIN works w ON w.id=page.id ORDER BY page.pos`
+          )
+          .all(...params, take, skip)
+          .map((row) => ({ ...row, isLive: !!row.isLive }))
+      : []
+    if (backwards) items.reverse()
     try {
-      return { items, total, ...orderInfo, years: this.years(query) } as Replies['query']
+      return {
+        items,
+        total,
+        ...orderInfo,
+        years: query.sort === 'watched' ? [] : this.years(query)
+      } as Replies['query']
     } catch (error) {
       if (!recoverableYearFailure(error)) throw error
       this.recordStorageFailure(query.accountId, 'query-years', error)
@@ -1041,23 +1055,28 @@ export class Store {
     }
   }
   private years(query: Query): number[] {
-    const yearScope = this.filter({
+    const yearScope = libraryFilter({
       ...query,
       search: '',
       pastPublicationBeforeYear: undefined,
+      publicationOnly: undefined,
       author: undefined,
       mediaType: 'all',
       year: null,
       month: null,
       sort: 'published'
     })
+    const key = JSON.stringify([yearScope.from, yearScope.params])
+    if (this.yearStats?.key === key) return this.yearStats.years
     // Only the small set of distinct years is sorted; sorting every matching row
     // inside SQLite can spill to the system temp directory even for a 60-row page.
-    return this.db
+    const years = this.db
       .prepare(`SELECT DISTINCT ${publicationYear} AS year ${yearScope.from}`)
       .all(...yearScope.params)
       .map((row) => Number(row.year))
       .filter((year) => year >= MIN_LIBRARY_YEAR && year <= MAX_LIBRARY_YEAR)
       .sort((a, b) => b - a)
+    this.yearStats = { key, years }
+    return years
   }
 }

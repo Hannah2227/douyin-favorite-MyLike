@@ -1,8 +1,10 @@
+import { COLLECTION_PAGE_SIZE } from './collection-policy'
+import { PlaybackRequests } from './playback-requests'
 import { HealthMonitor } from './health'
 import { favoriteReadOperation } from '../shared/task-presentation'
 import { douyinWorkLink } from '../shared/work-link'
-import { healthStatus, type HealthSnapshot } from '../shared/health'
-import { blockedFavoriteTask, favoriteOperation, FavoritesService } from './favorites'
+import type { HealthSnapshot } from '../shared/health'
+import { FavoritesService } from './favorites'
 import { FavoriteActions } from './favorite-actions'
 import { app, shell, clipboard, dialog, type BrowserWindow } from 'electron'
 import { randomUUID } from 'node:crypto'
@@ -10,6 +12,7 @@ import { join } from 'node:path'
 import type {
   Account,
   Command,
+  CollectionTask,
   Diagnostics,
   FavoritesTask,
   MobileLibrarySource,
@@ -23,12 +26,10 @@ import {
   parseIdentity,
   parseLikedPage,
   parseLikeState,
-  parseMedia,
   parseWork,
   parseWriteResult,
   parseFavoriteFolders,
-  parseFavoritesPage,
-  parseCommentPage
+  parseFavoritesPage
 } from './douyin/parse'
 import { Authentication } from './authentication'
 import type { AccessTarget } from './douyin/page-state'
@@ -36,19 +37,20 @@ import type { Operation } from './douyin/page-request'
 import { AppError } from './errors'
 import { version } from '../../package.json'
 import { RequestLane } from './request-lane'
-import { CollectionService } from './collection'
+import { CollectionService, likedParameters } from './collection'
 import { AccountService } from './accounts'
 import { DataMaintenance } from './data-maintenance'
 import { UnlikeService } from './unlike'
 import { metadataBytes } from './storage/usage'
 import { runtimeEventCategory, type RuntimeEventInput } from '../shared/runtime-events'
-import { saveMobileLibrary } from './mobile-export'
+import { runExport, saveMobileLibrary } from './mobile-export'
 import { themeSchema, type Theme } from '../shared/preferences'
+import { rememberedBounds } from './window-state'
 
 const storedTheme = themeSchema.catch('dark')
 export const themeColors = {
-  light: { color: '#f7f8fb', symbolColor: '#202436' },
-  classic: { color: '#101014', symbolColor: '#ececf2' },
+  light: { color: '#f2f3f7', symbolColor: '#202436' },
+  classic: { color: '#13131a', symbolColor: '#ececf2' },
   dark: { color: '#181818', symbolColor: '#f2f2f2' }
 }
 
@@ -61,16 +63,11 @@ export class Application {
   private busy = false
   private epoch = 0
   private libraryRevision = 0
-  private mediaEpoch = 0
-  private activeComments: { queueId: string; revision: number; cancelled: boolean } | null = null
-  private activeMedia: {
-    accountId: string
-    workId: string
-    queueId: string | null
-    cancelled: boolean
-  } | null = null
+  private watchedRevision = 0
+  private readonly playbackRequests: PlaybackRequests
   private closing = false
   private exportingMobileLibrary = false
+  private exportJob?: Promise<unknown>
   private accountAction: Promise<unknown> | null = null
   private readonly accounts: AccountService
   private readonly maintenance: DataMaintenance
@@ -86,15 +83,23 @@ export class Application {
     readonly engine: DouyinEngine,
     private readonly changed: () => void,
     private readonly parent: () => BrowserWindow | null = () => null,
-    storageWarning: () => string | undefined = () => undefined
+    storageWarning: () => string | undefined = () => undefined,
+    private readonly small?: import('./small-window').SmallWindow
   ) {
+    this.playbackRequests = new PlaybackRequests(
+      database,
+      engine,
+      this.run.bind(this),
+      this.identity.bind(this),
+      parent
+    )
     engine.setObserver((accountId, event) => this.record(accountId, event))
     this.authentication = new Authentication(
       engine,
       this.run.bind(this),
       async (accountId, target, check, kind) => {
         await this.verifyAccess(accountId, target, check, kind === 'login')
-        if (this.healthAfterAuth.delete(accountId))
+        if (this.healthAfterAuth.delete(accountId) && !this.authentication.hasPendingCollection(accountId))
           setTimeout(() => {
             if (!this.closing) void this.checkHealth(accountId).catch(() => {})
           }, 0)
@@ -117,7 +122,8 @@ export class Application {
         changed()
       },
       undefined,
-      this.record.bind(this)
+      this.record.bind(this),
+      this.resumeAfterVerification.bind(this)
     )
     this.favorites = new FavoritesService(
       database,
@@ -129,7 +135,8 @@ export class Application {
         changed()
       },
       undefined,
-      this.record.bind(this)
+      this.record.bind(this),
+      this.resumeAfterVerification.bind(this)
     )
     this.unlike = new UnlikeService(
       database,
@@ -174,55 +181,35 @@ export class Application {
       .catch(() => console.error('[MyLike] Runtime record could not be saved.'))
   }
   async snapshot(): Promise<Snapshot> {
-    const accounts = await this.database.call('accounts', undefined)
-    const active = await this.database.call('setting', { key: 'activeAccount' })
-    const theme = await this.database.call('setting', { key: 'theme' })
-    const activeAccountId = accounts.some((a) => a.id === active) ? active : (accounts[0]?.id ?? null)
-    const favorites = activeAccountId
-      ? await this.database.call('favoritesTask', { accountId: activeAccountId })
-      : null
-    const favoritesUpdate = activeAccountId
-      ? await this.database.call('favoritesTask', { accountId: activeAccountId, mode: 'update' })
-      : null
+    const data = await this.database.call('appSnapshot', undefined)
+    const { activeAccountId } = data
     return {
-      accounts,
-      activeAccountId,
-      theme: storedTheme.parse(theme),
+      ...data,
+      theme: storedTheme.parse(data.theme),
       engine: this.engine.snapshot(),
       authentication: this.authentication.snapshot(),
-      health: activeAccountId
-        ? this.healthWithFavoriteCheckpoint(activeAccountId, favorites, favoritesUpdate)
-        : null,
+      health: activeAccountId ? this.health.snapshot(activeAccountId) : null,
       busy: this.busy,
-      collection: activeAccountId
-        ? await this.database.call('collection', { accountId: activeAccountId })
-        : null,
       recovery: activeAccountId ? this.engine.recovery(activeAccountId) : [],
       accessChecks: [...this.accessChecks.values()].filter((item) => item.accountId === activeAccountId),
       collectionActivity: this.collection.activity,
-      unlike: activeAccountId ? await this.database.call('unlikeTask', { accountId: activeAccountId }) : null,
-      favorites,
       favoritesActivity: this.favorites.activity,
-      favoritesUpdate,
       libraryRevision: this.libraryRevision,
-      playback: activeAccountId
-        ? await this.database.call('queueState', { accountId: activeAccountId })
-        : null,
-      playbackPreferences: await this.database.call('playbackPreferences', {}),
-      appPreferences: await this.database.call('appPreferences', {}),
+      watchedRevision: this.watchedRevision,
       version
     }
   }
   async applyAppearance(theme?: Theme): Promise<void> {
     const value = theme ?? storedTheme.parse(await this.database.call('setting', { key: 'theme' }))
     const colors =
-      this.playerVisible && value !== 'dark'
+      this.playerVisible && value === 'light'
         ? { color: '#111113', symbolColor: '#ececf2' }
         : themeColors[value]
     const win = this.parent()
     if (!win || win.isDestroyed()) return
     win.setBackgroundColor(colors.color)
-    if (process.platform === 'win32') win.setTitleBarOverlay({ ...colors, height: 30 })
+    if (this.small) this.small.setOverlay(colors)
+    else if (process.platform === 'win32') win.setTitleBarOverlay({ ...colors, height: 30 })
   }
   private async exclusive<T>(action: () => Promise<T>): Promise<T> {
     const previous = this.admission
@@ -238,9 +225,8 @@ export class Application {
     }
   }
   private async active(accountId: string): Promise<Account> {
-    const snapshot = await this.snapshot()
-    const account = snapshot.accounts.find((a) => a.id === accountId)
-    if (!account || snapshot.activeAccountId !== accountId)
+    const account = await this.database.call('activeAccount', undefined)
+    if (!account || account.id !== accountId)
       throw new AppError('ACCOUNT_CHANGED', '操作账号已变化，请重新选择。')
     return account
   }
@@ -383,9 +369,10 @@ export class Application {
         { recovery: true }
       )
       check()
-      if (target.operation === 'likes') parseLikedPage(data)
-      else if (target.operation === 'folders') parseFavoriteFolders(data)
-      else if (['favorites', 'folderItems'].includes(target.operation)) parseFavoritesPage(data)
+      const options = { allowEmpty: this.authentication.hasPendingCollection(accountId) }
+      if (target.operation === 'likes') parseLikedPage(data, options)
+      else if (target.operation === 'folders') parseFavoriteFolders(data, options)
+      else if (['favorites', 'folderItems'].includes(target.operation)) parseFavoritesPage(data, options)
       else if (target.operation === 'detail') {
         if (String(data.aweme_detail?.aweme_id) !== target.parameters.aweme_id)
           throw new AppError('WORK_UNAVAILABLE', '原作品详情尚未恢复，请稍后重试。')
@@ -406,88 +393,44 @@ export class Application {
       this.accessChecks.set(JSON.stringify([accountId, operation]), { accountId, operation, at })
     return bound
   }
-  private healthWithFavoriteCheckpoint(
-    accountId: string,
-    sync: FavoritesTask | null,
-    update: FavoritesTask | null
-  ) {
-    const state = this.health.snapshot(accountId)
-    const task = blockedFavoriteTask(sync, update)
-    if (!task) return state
-    const operation = favoriteOperation(task)
-    const checkpoint = this.favorites.checkpointHealth(
-      task,
-      state.entries.find((entry) => entry.operation === operation)
-    )
-    const entries = [...state.entries.filter((entry) => entry.operation !== operation), checkpoint]
-    return { ...state, entries, status: healthStatus(entries) }
-  }
-  private async verifyFavoriteCheckpoint(accountId: string): Promise<boolean> {
-    const pending = await this.exclusive(async () => {
-      if (
-        this.closing ||
-        this.accountAction ||
-        this.collection.running ||
-        this.unlike.running ||
-        this.favorites.running
-      )
-        return null
-      const sync = await this.database.call('favoritesTask', { accountId })
-      const update = await this.database.call('favoritesTask', { accountId, mode: 'update' })
-      const task = blockedFavoriteTask(sync, update)
-      if (!task) return null
-      const result = this.favorites.verifyCheckpoint(
-        task,
-        (check) => this.verifyAccess(accountId, null, check, true),
-        () => {
-          this.healthAfterAuth.delete(accountId)
-          this.engine.hide(accountId)
-          this.authentication.stop()
-        }
-      )
-      return { task, result }
-    })
-    if (!pending) return false
-    const { task, result } = pending
-    const operation = favoriteOperation(task)
-    try {
-      await result
-      this.health.observe(accountId, operation)
-    } catch (error) {
-      if (
-        !(error instanceof AppError) ||
-        ['CANCELLED', 'ACCOUNT_CHANGED', 'CLOSING', 'BUSY', 'TASK_CHANGED'].includes(error.code)
-      )
-        throw error
-      const checkpoint = this.favorites.checkpointHealth(task)
-      if (
-        [
-          'AUTH_REQUIRED',
-          'LOGIN_PENDING',
-          'IDENTITY_MISMATCH',
-          'DUPLICATE_ACCOUNT',
-          'VERIFICATION_REQUIRED'
-        ].includes(error.code)
-      ) {
-        this.healthAfterAuth.add(accountId)
-        this.engine.requireAttention(
-          accountId,
-          error.code === 'VERIFICATION_REQUIRED' ? 'verification' : 'login',
-          {
-            operation,
-            parameters: {
-              cursor: task.cursor,
-              count: '20',
-              ...(task.folderId ? { collects_id: task.folderId } : {})
-            }
-          }
+  private resumeAfterVerification(task: CollectionTask | FavoritesTask) {
+    const { accountId, id, updatedAt } = task
+    const epoch = this.epoch
+    this.authentication.afterVerification(accountId, () => {
+      void this.exclusive(async () => {
+        const busy = () =>
+          this.closing ||
+          this.accountAction ||
+          epoch !== this.epoch ||
+          this.collection.running ||
+          this.favorites.running ||
+          this.unlike.running ||
+          this.authentication.snapshot()
+        if (busy()) return
+        await this.active(accountId)
+        const current =
+          'stage' in task
+            ? await this.database.call('favoritesTask', { accountId, mode: task.mode })
+            : await this.database.call('collection', { accountId })
+        if (
+          busy() ||
+          current?.id !== id ||
+          current.status !== 'paused' ||
+          current.updatedAt !== updatedAt ||
+          current.cursor !== task.cursor ||
+          current.errorCode !== task.errorCode
         )
-      }
-      if (checkpoint.code !== error.code && !error.retryAt) throw error
-    }
-    return true
+          return
+        if ('stage' in task) await this.favorites.control(accountId, id, 'resume', task.mode)
+        else await this.collection.control(accountId, id, 'resume')
+      }).catch(() =>
+        this.record(accountId, { kind: 'auth', message: '验证后未能自动续采，请检查任务状态。' })
+      )
+    })
   }
-  private async checkHealth(accountId: string, recoverFavorites = false): Promise<HealthSnapshot> {
+  private async checkHealth(accountId: string): Promise<HealthSnapshot> {
+    if (this.authentication.hasPendingCollection(accountId))
+      throw new AppError('BUSY', '请先在抖音窗口完成验证，采集会自动继续。')
     const existing = this.healthRuns.get(accountId)
     if (existing) return existing
     const run = (async () => {
@@ -497,10 +440,6 @@ export class Application {
       this.changed()
       let completed = false
       try {
-        if (recoverFavorites && (await this.verifyFavoriteCheckpoint(accountId))) {
-          completed = true
-          return
-        }
         await this.run(accountId, async (check) => {
           const identityWaiting = this.engine.recovery(accountId).some((r) => r.operation === 'self')
           let identity: Account
@@ -534,34 +473,29 @@ export class Application {
               throw error
             return
           }
-          const likes = await this.database.call('collection', { accountId })
           const favorites = await this.database.call('favoritesTask', { accountId })
           const targets: AccessTarget[] = [
             {
               operation: 'likes',
-              parameters: { sec_user_id: identity.remoteId!, max_cursor: '0', count: '18' }
+              parameters: likedParameters(identity.remoteId!, '0')
             },
-            { operation: 'favorites', parameters: { cursor: '0', count: '20' } },
-            { operation: 'folders', parameters: { cursor: '0', count: '20' } }
+            { operation: 'favorites', parameters: { cursor: '0', count: COLLECTION_PAGE_SIZE } },
+            { operation: 'folders', parameters: { cursor: '0', count: COLLECTION_PAGE_SIZE } }
           ]
-          if (likes?.errorCode && likes.cursor !== '0')
-            targets.push({
-              operation: 'likes',
-              parameters: { sec_user_id: identity.remoteId!, max_cursor: likes.cursor, count: '18' }
-            })
           if (favorites?.stage === 'folder' && favorites.folderId)
             targets.push({
               operation: 'folderItems',
-              parameters: { collects_id: favorites.folderId, cursor: favorites.cursor, count: '20' }
+              parameters: {
+                collects_id: favorites.folderId,
+                cursor: '0',
+                count: COLLECTION_PAGE_SIZE
+              }
             })
           for (const issue of (favorites?.issues ?? []).slice(0, 5))
             targets.push({
               operation: 'folderItems',
-              parameters: { collects_id: issue.folderId, cursor: '0', count: '20' }
+              parameters: { collects_id: issue.folderId, cursor: '0', count: COLLECTION_PAGE_SIZE }
             })
-          const original = this.engine.recoveryTarget(accountId)
-          if (original && ['likes', 'favorites', 'folders', 'folderItems'].includes(original.operation))
-            targets.push(original)
           const seen = new Set<string>(),
             failed = new Set<string>()
           let attention = false
@@ -592,7 +526,7 @@ export class Application {
               )
                 targets.push({
                   operation: 'folderItems',
-                  parameters: { collects_id: page.folders[0]!.id, cursor: '0', count: '20' }
+                  parameters: { collects_id: page.folders[0]!.id, cursor: '0', count: COLLECTION_PAGE_SIZE }
                 })
               if (page.hasMore && ('folders' in page ? !page.folders.length : !page.items.length))
                 throw new AppError('EMPTY_PAGE', '暂时未能取得可用内容，请稍后核验。')
@@ -632,7 +566,7 @@ export class Application {
           }
           if ((favorites?.issues?.length ?? 0) > 5)
             this.health.observe(accountId, 'folderItems', 'MORE_CHECKS')
-          if (!attention) {
+          if (!attention && !this.authentication.hasPendingCollection(accountId)) {
             this.engine.hide(accountId)
             this.authentication.stop()
           }
@@ -661,13 +595,7 @@ export class Application {
         this.changed()
       }
     })()
-    const result = run.then(async () =>
-      this.healthWithFavoriteCheckpoint(
-        accountId,
-        await this.database.call('favoritesTask', { accountId }),
-        await this.database.call('favoritesTask', { accountId, mode: 'update' })
-      )
-    )
+    const result = run.then(() => this.health.snapshot(accountId))
     this.healthRuns.set(accountId, result)
     try {
       return await result
@@ -741,11 +669,10 @@ export class Application {
   }
   private async favoriteReadOperation(
     accountId: string,
-    mode: 'sync' | 'update' = 'sync',
-    probe = false
+    mode: 'sync' | 'update' = 'sync'
   ): Promise<Operation> {
     const task = await this.database.call('favoritesTask', { accountId, mode })
-    return probe && task?.status === 'partial' ? 'favorites' : favoriteReadOperation(task)
+    return favoriteReadOperation(task)
   }
   private async quiesce(): Promise<void> {
     await this.unlike.stop()
@@ -763,13 +690,14 @@ export class Application {
     const epoch = this.epoch
     try {
       await this.active(accountId)
-      const prepared = await this.database.call('mobileLibraryExport', { accountId, source })
+      const count = await this.database.call('mobileLibraryCount', { accountId, source })
       const label = source === 'favorites' ? '收藏' : '喜欢'
+      if (!count) throw new AppError('EXPORT_EMPTY', `当前账号没有可导出的${label}作品。`)
       const owner = this.parent()
       if (this.closing || !owner || owner.isDestroyed())
         throw new AppError('CLOSING', '窗口已关闭，未导出清单。')
       const selected = await dialog.showSaveDialog(owner, {
-        title: `导出 ${prepared.count} 条${label}作品`,
+        title: `导出 ${count} 条${label}作品`,
         defaultPath: join(
           app.getPath('documents'),
           `MyLike-${label}-${new Date().toISOString().slice(0, 10)}.mylike.json`
@@ -778,14 +706,28 @@ export class Application {
       })
       if (selected.canceled || !selected.filePath) return null
       const filePath = selected.filePath
-      return await this.exclusive(async () => {
+      const guard = () => {
         if (this.closing || epoch !== this.epoch)
           throw new AppError('CANCELLED', '账号或应用状态已变化，未导出清单。')
-        await this.active(accountId)
-        await saveMobileLibrary(filePath, prepared.text, app.getPath('userData'))
-        return { count: prepared.count, filePath }
-      })
+      }
+      guard()
+      const job = saveMobileLibrary(
+        filePath,
+        app.getPath('userData'),
+        (fd) => runExport(this.database.file, accountId, source, fd),
+        (publish) =>
+          this.exclusive(async () => {
+            guard()
+            await this.active(accountId)
+            guard()
+            await publish()
+          })
+      )
+      this.exportJob = job
+      const result = await job
+      return { ...result, filePath }
     } finally {
+      this.exportJob = undefined
       this.exportingMobileLibrary = false
     }
   }
@@ -797,10 +739,8 @@ export class Application {
         'probe',
         'collectionStart',
         'favoritesStart',
-        'favoritesProbe',
         'unlikeStart',
         'likeCurrent',
-        'collectPage',
         'favoriteEditor',
         'favoriteSave',
         'favoriteCreateFolder'
@@ -833,9 +773,7 @@ export class Application {
       [
         'createAccount',
         'switchAccount',
-        'collectPage',
         'collectionStart',
-        'deleteLocal',
         'favoriteEditor',
         'favoriteSave',
         'favoriteCreateFolder',
@@ -849,12 +787,11 @@ export class Application {
         return this.exportMobileLibrary(input.accountId, input.source)
       case 'appPreferences': {
         const value = await this.database.call('appPreferences', input)
-        this.parent()?.webContents.setZoomFactor(value.zoom)
+        if (this.small) this.small.setZoom(value.zoom)
+        else this.parent()?.webContents.setZoomFactor(value.zoom)
         this.changed()
         return value
       }
-      case 'checkDatabase':
-        return this.database.call('checkDatabase', {})
       case 'copyDiagnostics': {
         const diagnostic = await this.execute('diagnostics', {})
         await clipboard.writeText(
@@ -872,6 +809,13 @@ export class Application {
         )
         return null
       }
+      case 'openWorkLink':
+        try {
+          await shell.openExternal(douyinWorkLink(input.workId))
+        } catch {
+          throw new AppError('OPEN_BROWSER_FAILED', '无法打开默认浏览器，请复制链接后手动打开。')
+        }
+        return null
       case 'copyWorkLink':
         await clipboard.writeText(douyinWorkLink(input.workId))
         return null
@@ -959,7 +903,7 @@ export class Application {
         }
       }
       case 'checkHealth':
-        return this.checkHealth(input.accountId, true)
+        return this.checkHealth(input.accountId)
       case 'collectionAction': {
         try {
           await this.collectionAction(input.accountId, input.source, input.action)
@@ -989,15 +933,6 @@ export class Application {
           this.record(input.accountId, { kind: 'auth', message: '手动身份核验成功，窗口已收起。' })
           return account
         })
-      case 'releaseEngine': {
-        await this.unlike.stop()
-        await this.favoriteActions.idle(true)
-        const paused = Promise.all([this.collection.pause(), this.favorites.pause()])
-        this.epoch++
-        this.engine.release()
-        await paused
-        return null
-      }
       case 'stopRequest': {
         const accountId = this.engine.snapshot().accountId
         if (accountId) this.engine.dismissAttention(accountId)
@@ -1009,46 +944,6 @@ export class Application {
         await paused
         return null
       }
-      case 'collectPage':
-        await this.active(input.accountId)
-        this.assertAvailable(input.accountId, ['likes'])
-        if (this.collection.running || this.favorites.running)
-          throw new AppError('BUSY', '请先暂停自动采集，再进行单页检查。')
-        return this.run(input.accountId, async (check) => {
-          const account = await this.identity(input.accountId, check)
-          check()
-          const saved = await this.database.call('checkpoint', { accountId: input.accountId })
-          const checkpoint = input.continue ? saved : null
-          if (checkpoint && !checkpoint.hasMore)
-            throw new AppError('NO_MORE', '当前断点已到列表末尾；可从头采集检查新增。')
-          const cursor = checkpoint?.cursor ?? '0'
-          const page = parseLikedPage(
-            await this.engine.request(input.accountId, 'likes', {
-              sec_user_id: account.remoteId!,
-              max_cursor: cursor,
-              min_cursor: '0',
-              count: '18',
-              publish_video_strategy_type: '2',
-              pc_client_type: '1'
-            })
-          )
-          check()
-          if (page.hasMore && page.cursor === cursor)
-            throw new AppError('CURSOR_STALLED', '分页游标没有前进，已停止以避免重复空转。')
-          const result = await this.database.call('savePage', {
-            accountId: input.accountId,
-            remoteId: account.remoteId!,
-            preserveCheckpoint: !input.continue && !!saved?.hasMore,
-            ...page
-          })
-          this.libraryRevision++
-          this.record(input.accountId, {
-            kind: 'task',
-            message: `单页检查完成：接收 ${result.received} 条，新增 ${result.added} 条。`
-          })
-          this.changed()
-          return result
-        })
       case 'favoriteFolders':
         await this.active(input.accountId)
         return this.database.call('favoriteFolders', input)
@@ -1081,14 +976,6 @@ export class Application {
             throw new AppError('BUSY', '请先暂停喜欢采集或取消点赞 / 收藏任务。')
           return this.favorites.start(input.accountId, input.mode)
         })
-      case 'favoritesProbe':
-        await this.active(input.accountId)
-        this.assertAvailable(input.accountId, [
-          await this.favoriteReadOperation(input.accountId, 'sync', true)
-        ])
-        if (this.collection.running || this.unlike.running || this.favorites.running)
-          throw new AppError('BUSY', '请先暂停自动任务，再进行收藏检查。')
-        return this.favorites.probe(input.accountId)
       case 'favoritesControl':
         await this.active(input.accountId)
         if (input.action === 'resume' && (this.collection.running || this.unlike.running))
@@ -1158,6 +1045,8 @@ export class Application {
           )
         })
       case 'unlikeControl': {
+        // Do not queue the stop signal behind the very reservation it must prevent.
+        if (input.action === 'stop') await this.unlike.stop(input)
         await this.active(input.accountId)
         if (input.action === 'resume') {
           const task = await this.database.call('unlikeTask', input)
@@ -1180,7 +1069,7 @@ export class Application {
           })
         }
         const task = await this.database.call('unlikeTask', input)
-        if (task?.status === 'running') await this.unlike.stop()
+        if (task?.status === 'running') await this.unlike.stop(input)
         if ((await this.database.call('unlikeTask', input))?.status !== 'stopped')
           await this.database.call('unlikeUpdate', {
             ...input,
@@ -1206,8 +1095,16 @@ export class Application {
           ...(await this.database.call('libraryOverview', input)),
           metadataBytes: await metadataBytes(app.getPath('userData'))
         }
+      case 'selectionStart':
+      case 'selectionEnd':
+        await this.active(input.accountId)
+        return this.database.call(command, input)
       case 'matchingIds':
-        return this.database.call('matchingIds', input)
+        await this.active(input.accountId)
+        return this.database.call(
+          'matchingIds',
+          input.selection ? input : { ...input, selectedIds: input.workIds }
+        )
       case 'queueMonths':
         await this.active(input.accountId)
         return this.database.call('queueMonths', input)
@@ -1226,15 +1123,16 @@ export class Application {
           this.changed()
           return result
         })
-      case 'deleteLocal': {
+      case 'queueWatched':
         return this.exclusive(async () => {
           await this.active(input.accountId)
-          const result = await this.database.call('deleteLocal', input)
-          this.libraryRevision++
-          this.changed()
-          return result
+          const changed = await this.database.call('queueWatched', input)
+          if (changed) {
+            this.watchedRevision++
+            this.changed()
+          }
+          return changed
         })
-      }
       case 'queueCreate':
       case 'queueResume':
       case 'queueMove':
@@ -1246,32 +1144,8 @@ export class Application {
           await this.active(input.accountId)
           const result = await this.database.call(command, input)
           if (command !== 'queueProgress') {
-            if (['queueCreate', 'queueDismiss'].includes(command)) this.mediaEpoch++
-            const comments = this.activeComments
-            if (
-              comments &&
-              (comments.queueId !== result.queueId ||
-                comments.revision !== result.revision ||
-                command === 'queueDismiss')
-            ) {
-              comments.cancelled = true
-              this.engine.cancel()
-            }
-            const active = this.activeMedia
-            // A prefetched next item becomes the current item when advancing.
-            // Keep that read alive; unrelated targets still cancel immediately.
-            if (
-              active &&
-              !(
-                active.accountId === result.accountId &&
-                active.queueId === result.queueId &&
-                active.workId === result.work.id &&
-                !result.completed
-              )
-            ) {
-              active.cancelled = true
-              this.engine.cancel()
-            }
+            if (command === 'queueCreate' && input.excludeWatched) this.watchedRevision++
+            this.playbackRequests.queueChanged(command, result)
             this.changed()
           }
           return result
@@ -1285,9 +1159,7 @@ export class Application {
           const queue = await this.database.call('queueState', { accountId: input.accountId })
           if (!queue || queue.queueId !== input.queueId || queue.revision !== input.revision)
             throw new AppError('QUEUE_CHANGED', '播放会话已变化。')
-          this.mediaEpoch++
-          if (this.activeComments) this.activeComments.cancelled = true
-          if (this.activeMedia || this.activeComments) this.engine.cancel()
+          this.playbackRequests.cancel()
           return null
         })
       case 'playbackPreferences': {
@@ -1295,133 +1167,29 @@ export class Application {
         this.changed()
         return preferences
       }
-      case 'backup':
-        return this.database.call('backup', { reason: 'manual' })
       case 'dataInfo':
         if (input.accountId) await this.active(input.accountId)
         return this.maintenance.info()
-      case 'openDataFolder':
-        return this.maintenance.open(input.target)
       case 'clearCache':
-        await this.active(input.accountId)
-        await this.quiesce()
         return this.exclusive(async () => {
-          await this.active(input.accountId)
-          await this.engine.clearCaches(input.accountId)
+          if (
+            this.playerVisible ||
+            this.authentication.snapshot() ||
+            this.lane.pending ||
+            this.collection.running ||
+            this.favorites.running ||
+            this.unlike.running
+          )
+            throw new AppError('BUSY', '请先结束播放、登录或当前任务，再清理缓存。')
+          const accounts = await this.database.call('accounts', undefined)
+          await this.engine.clearCaches(accounts.map(({ id }) => id))
           this.changed()
           return null
         })
-      case 'media': {
-        const epoch = this.mediaEpoch
-        const request = {
-          accountId: input.accountId,
-          workId: input.workId,
-          queueId: input.playback?.queueId ?? null,
-          cancelled: false
-        }
-        return this.run(input.accountId, async (check) => {
-          const guard = () => {
-            check()
-            if (epoch !== this.mediaEpoch || request.cancelled)
-              throw new AppError('CANCELLED', '已切换播放目标，旧取链已取消。')
-          }
-          guard()
-          const validateQueue = async () => {
-            if (!input.playback) return
-            const queue = await this.database.call('queueState', { accountId: input.accountId })
-            if (
-              !queue ||
-              queue.queueId !== input.playback.queueId ||
-              !(
-                (queue.revision === input.playback.revision &&
-                  [queue.work.id, queue.next?.id].includes(input.workId)) ||
-                (queue.revision > input.playback.revision &&
-                  queue.work.id === input.workId &&
-                  !queue.completed)
-              )
-            )
-              throw new AppError('QUEUE_CHANGED', '播放目标已变化，旧取链已丢弃。')
-          }
-          await validateQueue()
-          guard()
-          this.activeMedia = request
-          try {
-            await this.identity(input.accountId, guard)
-            guard()
-            const media = parseMedia(
-              await this.engine.request(input.accountId, 'detail', {
-                aweme_id: input.workId,
-                publish_video_strategy_type: '2',
-                pc_client_type: '1'
-              })
-            )
-            guard()
-            if (media.work.id !== input.workId)
-              throw new AppError('INVALID_RESPONSE', '作品详情与请求目标不一致。')
-            await validateQueue()
-            guard()
-            if (media.work.coverUrl) {
-              try {
-                const cover = await this.database.call('workCover', {
-                  accountId: input.accountId,
-                  workId: input.workId,
-                  coverUrl: media.work.coverUrl
-                })
-                if (cover.updated) this.libraryRevision++
-              } catch {
-                console.error('[MyLike] Cover metadata could not be updated.')
-              }
-              guard()
-            }
-            return media
-          } finally {
-            this.activeMedia = null
-          }
-        })
-      }
-      case 'comments': {
-        const { accountId, workId, queueId, revision, commentId, cursor } = input
-        const operation = commentId ? 'commentReplies' : 'comments'
-        return this.run(accountId, async (check) => {
-          const request = { queueId, revision, cancelled: false }
-          const assertScope = async () => {
-            const queue = await this.database.call('queueState', { accountId })
-            check()
-            if (
-              request.cancelled ||
-              !queue ||
-              queue.queueId !== queueId ||
-              queue.revision !== revision ||
-              queue.work.id !== workId
-            )
-              throw new AppError('QUEUE_CHANGED', '作品已切换，请重新打开评论。')
-          }
-          await assertScope()
-          this.engine.assertAvailable(accountId, operation)
-          this.activeComments = request
-          try {
-            await this.identity(accountId, check)
-            await assertScope()
-            const parameters: Record<string, string> = { cursor, count: '20', item_type: '0' }
-            if (commentId) {
-              parameters.item_id = workId
-              parameters.comment_id = commentId
-            } else
-              Object.assign(parameters, {
-                aweme_id: workId,
-                insert_ids: '',
-                whale_cut_token: '',
-                cut_version: '1',
-                rcFT: ''
-              })
-            const data = await this.engine.request(accountId, operation, parameters)
-            await assertScope()
-            return parseCommentPage(data, workId, cursor)
-          } finally {
-            this.activeComments = null
-          }
-        })
-      }
+      case 'media':
+        return this.playbackRequests.media(input)
+      case 'comments':
+        return this.playbackRequests.comments(input)
       case 'theme':
         await this.database.call('setting', { key: 'theme', value: input.theme })
         await this.applyAppearance(input.theme)
@@ -1435,7 +1203,17 @@ export class Application {
         }
         return null
       case 'windowPresentation':
+        if (this.playerVisible === input.player) return null
         this.playerVisible = input.player
+        if (
+          !input.player &&
+          !this.authentication.snapshot() &&
+          !this.lane.pending &&
+          !this.collection.running &&
+          !this.favorites.running &&
+          !this.unlike.running
+        )
+          this.engine.afterPlayback()
         await this.applyAppearance()
         return null
       case 'diagnostics':
@@ -1472,12 +1250,13 @@ export class Application {
         const preferences = await this.database.call('appPreferences', {})
         if (preferences.rememberWindow)
           await this.database.call('windowState', {
-            state: { ...win.getNormalBounds(), maximized: win.isMaximized() }
+            state: { ...rememberedBounds(win), maximized: win.isMaximized() }
           })
       } catch {
         console.error('[MyLike] Window preferences could not be saved; task shutdown completed.')
       }
     }
+    await this.exportJob?.catch(() => {})
     await this.database.close()
   }
 }

@@ -1,7 +1,11 @@
-import { BrowserWindow, session } from 'electron'
+import { COLLECTION_PAGE_SIZE } from '../collection-policy'
+import { app, BrowserWindow, session } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { PageCounts } from '../page-counts'
 import type { EngineStatus } from '../../shared/contracts'
 import { AppError } from '../errors'
+import { hasAccountPartition, schedulePartitionRemoval } from '../session-partitions'
 import { buildPageScript, serializeForScript, isWriteOperation, type Operation } from './page-request'
 import {
   parseResponse,
@@ -36,8 +40,13 @@ const allowedPage = (value: string): boolean => {
 }
 const guardedSessions = new WeakSet<Electron.Session>()
 type PageReply = { id?: unknown; error?: unknown; body?: unknown; status?: unknown }
+declare const __MYLIKE_PAGE_COUNTS__: boolean
 
 export class DouyinEngine {
+  private readonly pageCounts =
+    typeof __MYLIKE_PAGE_COUNTS__ !== 'undefined' && __MYLIKE_PAGE_COUNTS__
+      ? new PageCounts(join(app.getPath('userData'), '采集页统计'))
+      : null
   private readonly recoveryGate = new RecoveryGate()
   private window: BrowserWindow | null = null
   private accountId: string | null = null
@@ -176,6 +185,20 @@ export class DouyinEngine {
   private disarmIdle() {
     if (this.idle) clearTimeout(this.idle)
     this.idle = null
+  }
+  afterPlayback() {
+    if (
+      !this.window ||
+      this.window.isDestroyed() ||
+      this.window.isVisible() ||
+      this.starting ||
+      this.operation ||
+      this.interaction ||
+      this.challengeSeen ||
+      this.failedTarget
+    )
+      return
+    this.armIdle()
   }
   private armIdle() {
     this.disarmIdle()
@@ -407,7 +430,12 @@ export class DouyinEngine {
     accountId: string,
     operation: Operation,
     parameters: Record<string, string> = {},
-    options: { recovery?: boolean; loginCheck?: boolean; allowNullFavoritePage?: boolean } = {}
+    options: {
+      recovery?: boolean
+      loginCheck?: boolean
+      collectionTaskId?: string
+      beforeDispatch?: () => void
+    } = {}
   ): Promise<Record<string, any>> {
     // Refusing a local early retry does not load a page, observe a new failure,
     // or extend the original waiting period.
@@ -438,7 +466,7 @@ export class DouyinEngine {
       win = await Promise.race([ready, cancelled])
       const target: AccessTarget =
         operation === 'favoriteFolderCreate'
-          ? { operation: 'folders', parameters: { cursor: '0', count: '20' } }
+          ? { operation: 'folders', parameters: { cursor: '0', count: COLLECTION_PAGE_SIZE } }
           : isWriteOperation(operation)
             ? { operation: 'detail', parameters: { aweme_id: parameters.aweme_id ?? '' } }
             : { operation, parameters: { ...parameters } }
@@ -447,7 +475,7 @@ export class DouyinEngine {
         this.requireAttention(accountId, this.interaction, target)
         throw new AppError(
           this.interaction === 'login' ? 'AUTH_REQUIRED' : 'VERIFICATION_REQUIRED',
-          '请先在抖音窗口完成登录或验证，再手动继续任务。'
+          '请先在抖音窗口完成登录或验证。'
         )
       }
       const before = await this.pageState(accountId)
@@ -456,6 +484,7 @@ export class DouyinEngine {
         if (!options.recovery) this.requireAttention(accountId, 'verification', target)
         throw new AppError('VERIFICATION_REQUIRED', '检测到安全验证，当前进度未推进，请完成验证后继续。')
       }
+      options.beforeDispatch?.()
       this.disarmIdle()
       generation = this.generation
       this.requestGeneration = generation
@@ -491,6 +520,11 @@ export class DouyinEngine {
         operation,
         workId: parameters.aweme_id ?? parameters.item_id
       })
+      if (this.pageCounts && options.collectionTaskId) {
+        const list = operation === 'folders' ? data.collects_list : data.aweme_list
+        if (Array.isArray(list))
+          await this.pageCounts.record(options.collectionTaskId, operation, list.length)
+      }
       if (operation === 'self') parseIdentity(data)
       // Preserve a confirmed write promptly. A challenge detected afterward
       // affects subsequent operations, not this response's known outcome.
@@ -508,7 +542,7 @@ export class DouyinEngine {
       }
       // JSON alone is not proof that the original collection endpoint recovered.
       if (operation === 'likes') parseLikedPage(data, { allowEmpty: true })
-      const favoriteOptions = { allowEmpty: true, allowNullPage: options.allowNullFavoritePage }
+      const favoriteOptions = { allowEmpty: true }
       if (operation === 'favorites' || operation === 'folderItems') parseFavoritesPage(data, favoriteOptions)
       if (operation === 'folders') parseFavoriteFolders(data, favoriteOptions)
       if (commentRead(operation))
@@ -633,6 +667,7 @@ export class DouyinEngine {
       await partition.clearCodeCaches({})
       await session.fromPartition('persist:mylike-ui').clearCache()
       partition.flushStorageData()
+      await schedulePartitionRemoval(app.getPath('sessionData'), accountId)
     } catch {
       throw new AppError(
         'ACCOUNT_SESSION_PURGE_FAILED',
@@ -640,18 +675,21 @@ export class DouyinEngine {
       )
     }
   }
-  async clearCaches(accountId: string): Promise<void> {
-    try {
-      const account = this.partition(accountId),
-        ui = session.fromPartition('persist:mylike-ui')
-      await Promise.all([
-        account.clearCache(),
-        account.clearCodeCaches({}),
-        ui.clearCache(),
-        ui.clearCodeCaches({})
-      ])
-    } catch {
-      throw new AppError('CACHE_CLEAR_FAILED', '缓存未能完整清理，请稍后重试；本地数据和登录凭据未主动清理。')
+  async clearCaches(accountIds: readonly string[]): Promise<void> {
+    const root = app.getPath('sessionData')
+    let failed = false
+    // Clear one session at a time, without creating profiles for unused accounts.
+    for (const id of [...accountIds, null]) {
+      try {
+        if (id !== null && !(await hasAccountPartition(root, id))) continue
+        const target = id === null ? session.fromPartition('persist:mylike-ui') : this.partition(id)
+        const results = await Promise.allSettled([target.clearCache(), target.clearCodeCaches({})])
+        if (results.some((result) => result.status === 'rejected')) failed = true
+      } catch {
+        failed = true
+      }
     }
+    if (failed)
+      throw new AppError('CACHE_CLEAR_FAILED', '部分缓存未能清理，请稍后重试。登录信息和本地数据已保留。')
   }
 }

@@ -1,6 +1,8 @@
+import { ArrowUpToLine, ArrowDownToLine, Square } from 'lucide-react'
 import { useState } from 'react'
 import type { Snapshot } from '../../shared/contracts'
 import { favoriteReadOperation, recoveryUntil } from '../../shared/task-presentation'
+import { rateLimitMessage } from '../../shared/task-recovery'
 import { useRecoveryClock } from './useRecoveryClock'
 import type { Perform } from './api'
 export function CollectionActions({
@@ -29,14 +31,33 @@ export function CollectionActions({
         (e) => e.operation === op && e.status === 'normal' && e.at >= at && Date.now() - e.at < 600000
       )
     )
+  const paused = [task, top].filter((t) => t?.status === 'paused' && t.errorCode)
   const blocked =
-    (!!task?.errorCode &&
-      !recovered(
-        source === 'likes' ? 'likes' : favoriteReadOperation(snapshot?.favorites),
-        task.updatedAt
-      )) ||
-    (!!top?.errorCode && !recovered(favoriteReadOperation(top), top.updatedAt)) ||
+    paused.length > 0 ||
     (rejected && !recovered(source === 'likes' ? 'likes' : 'favorites', rejectedFor?.at ?? 0))
+  const retry =
+    paused.length === 1
+      ? paused[0]?.mode === 'incremental' || paused[0] === top
+        ? '「更新顶部」'
+        : '「向下采集」'
+      : '原采集按钮'
+  const limited =
+    [task, top].some(
+      (t) =>
+        t?.status === 'paused' &&
+        t.errorCode === 'RATE_LIMITED' &&
+        !recovered('stage' in t ? favoriteReadOperation(t) : 'likes', t.updatedAt)
+    ) ||
+    snapshot?.recovery?.some(
+      (r) =>
+        r.accountId === accountId &&
+        r.code === 'RATE_LIMITED' &&
+        r.retryAt > now &&
+        (r.operation === 'self' ||
+          (source === 'likes'
+            ? r.operation === 'likes'
+            : ['folders', 'favorites', 'folderItems'].includes(r.operation)))
+    )
   const waiting = (operation: string) =>
     accountId ? recoveryUntil(accountId, ['self', operation], snapshot?.recovery) > now : false
   const execute = (action: 'top' | 'down' | 'stop') =>
@@ -62,7 +83,7 @@ export function CollectionActions({
           }
           onClick={() => execute('top')}
         >
-          更新顶部
+          <ArrowUpToLine size={16} /> 更新顶部
         </button>
         <button
           disabled={
@@ -73,15 +94,24 @@ export function CollectionActions({
           }
           onClick={() => execute('down')}
         >
-          向下采集
+          <ArrowDownToLine size={16} /> 向下采集
         </button>
-        <button disabled={!accountId || (!running && !pending)} onClick={() => execute('stop')}>
-          停止
-        </button>
+        {(running || pending) && (
+          <button className="stop-job" disabled={!accountId} onClick={() => execute('stop')}>
+            <Square size={13} />
+            停止
+          </button>
+        )}
       </div>
       {blocked && !running && (
         <small className="collection-blocked" role="status">
-          任务受阻，进度已保存。请到“任务”核验状态。
+          {limited
+            ? rateLimitMessage
+            : snapshot?.authentication?.kind === 'verification'
+              ? '请在抖音窗口完成验证。'
+              : paused.length
+                ? '采集已暂停，进度已保存。稍后点击' + retry + '继续。'
+                : '未能启动采集，请稍后重试。'}
         </small>
       )}
     </div>

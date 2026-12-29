@@ -6,7 +6,7 @@ import {
   type Locator,
   type Page
 } from '@playwright/test'
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Command, QueueState } from '../../src/shared/contracts'
@@ -162,6 +162,24 @@ async function closeRemoteWindow(accountId: string) {
       .close()
   }, accountId)
 }
+async function collectFixture(accountId: string, single = true) {
+  await app.evaluate((_, single) => {
+    ;(globalThis as any).__singleFixture = single
+  }, single)
+  try {
+    const start = await invoke('collectionStart', { accountId, mode: 'update' })
+    if (!start.ok) return start
+    await expect
+      .poll(async () => (await invoke('snapshot')).data.collection?.status, { timeout: 30000 })
+      .toBe('completed')
+    return { ok: true, data: (await invoke('snapshot')).data.collection }
+  } finally {
+    await app.evaluate(() => {
+      ;(globalThis as any).__singleFixture = false
+    })
+  }
+}
+
 async function installPlatform(accountId: string, slow?: 'identity' | 'page') {
   await app.evaluate(
     async ({ session }, { accountId, slow, workId }) => {
@@ -272,7 +290,13 @@ async function installPlatform(accountId: string, slow?: 'identity' | 'page') {
             ;(globalThis as any).__mylikeSlowFirstIdentity = false
             await new Promise((resolve) => setTimeout(resolve, (globalThis as any).__identityDelayMs ?? 1500))
           }
-          body = { status_code: 0, user: { sec_uid: 'MS4wLjAB_fixture_identity_1', nickname: '测试用户' } }
+          body = {
+            status_code: 0,
+            user: {
+              sec_uid: 'MS4wLjAB_fixture_identity_1',
+              nickname: '测试用户'
+            }
+          }
           if ((globalThis as any).__mylikeOtherIdentity)
             body = { status_code: 0, user: { sec_uid: 'MS4wLjAB_fixture_identity_2', nickname: '其他用户' } }
           if ((globalThis as any).__mylikeAuthLost) body = { status_code: 0, user: {} }
@@ -313,6 +337,7 @@ async function installPlatform(accountId: string, slow?: 'identity' | 'page') {
                   has_more: 1
                 }
               : { status_code: 0, aweme_list: [], max_cursor: '0', has_more: 0 }
+          if ((globalThis as any).__singleFixture) (body as any).has_more = 0
           if ((globalThis as any).__mylikeLongCollection || (globalThis as any).__mylikeReplayCollection)
             body = {
               status_code: 0,
@@ -701,7 +726,7 @@ async function prepareQueue(count = 3, gallery = false, portrait = false, captio
     },
     { ids, gallery, caption }
   )
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
+  expect((await collectFixture(accountId)).ok).toBe(true)
   await expect(page.locator('.list-caption')).toContainText(`${count} 条内容`)
   return { accountId, ids }
 }
@@ -838,6 +863,10 @@ async function prepareScrollableLibrary(splitTypes = false) {
           return { ok: false, error: { code: 'READ_FAILED', message: '受控下一页读取失败' } }
         const response = await handler(event, command, input)
         if (response.ok) row.ids = response.data.items.map((work: { id: string }) => work.id)
+        if (input.mediaType === 'gallery' && (globalThis as any).__holdFilter)
+          await new Promise<void>((resolve) => {
+            ;(globalThis as any).__releaseFilter = resolve
+          })
         if (
           input.offset === 100 &&
           row.source === 'likes' &&
@@ -876,6 +905,20 @@ test.afterEach(async () => {
 })
 
 test('creates an isolated SQLite profile, persists accounts and theme, and loads without Node in UI', async ({}, info) => {
+  if (process.env.MYLIKE_EXECUTABLE) {
+    const packaged = await app.evaluate(({ app }) => {
+      const fs = process.getBuiltinModule('node:fs') as typeof import('node:fs')
+      const { join } = process.getBuiltinModule('node:path') as typeof import('node:path')
+      return {
+        locales: fs.readdirSync(join(process.resourcesPath, '..', 'locales')).sort(),
+        archive: fs.readdirSync(app.getAppPath()),
+        notices: fs.readdirSync(join(process.resourcesPath, 'legal'))
+      }
+    })
+    expect(packaged.locales).toEqual(['en-US.pak', 'zh-CN.pak', 'zh-TW.pak'])
+    expect(packaged.archive).not.toContain('node_modules')
+    expect(packaged.notices).toContain('THIRD-PARTY-NOTICES.txt')
+  }
   const accountId = await addAccount()
   expect((await invoke('snapshot')).data.version).toBe(version)
   await screenshot(info.outputPath('library-dark.png'))
@@ -901,17 +944,14 @@ test('executes main-world requests in a hidden account session, saves pages and 
   await page.getByRole('button', { name: '任务', exact: true }).click()
   expect((await invoke('probe', { accountId })).ok).toBe(true)
   await page.getByText('诊断与运行记录', { exact: true }).click()
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
-  expect((await invoke('collectPage', { accountId, continue: true })).ok).toBe(true)
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
-  expect((await invoke('collectPage', { accountId, continue: true })).ok).toBe(true)
+  expect((await collectFixture(accountId, false)).ok).toBe(true)
   const calls = await app.evaluate(() => (globalThis as any).__mylikeTestCalls as string[])
   const likes = calls.filter((value) => value.includes('/aweme/favorite/')).map((value) => new URL(value))
   expect(likes.map((url) => url.searchParams.get('max_cursor'))).toEqual([
     '0',
     '7381234567890123457',
-    '0',
-    '7381234567890123459'
+    '7381234567890123459',
+    '7381234567890123459' // confirm the empty tail before committing
   ])
   expect(likes.every((url) => url.searchParams.get('_fixture_sdk') === 'page-main-world')).toBe(true)
   expect(
@@ -968,6 +1008,8 @@ test('automatically collects, pauses, restores its task after restart and plays 
   })
   await page.getByRole('button', { name: '向下采集', exact: true }).click()
   await expect.poll(async () => (await invoke('snapshot')).data.collection?.pages).toBeGreaterThanOrEqual(1)
+  expect(await invoke('clearCache', {})).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+  expect((await invoke('snapshot')).data.collection.status).toBe('running')
   await page
     .getByRole('button', { name: /测试视频：喜欢的日常/ })
     .first()
@@ -1212,7 +1254,7 @@ test('keeps gallery music while changing slides and releases media when leaving 
   await app.evaluate(() => {
     ;(globalThis as any).__mylikeGallery = true
   })
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
+  expect((await collectFixture(accountId)).ok).toBe(true)
   await page.getByRole('button', { name: /测试视频：喜欢的日常/ }).click()
   await expect
     .poll(() => page.locator('video').evaluate((node) => (node as HTMLVideoElement).readyState))
@@ -1266,7 +1308,8 @@ test('releases and recreates the engine while keeping account cookies across app
         win.webContents.getURL().startsWith('https://www.douyin.com/')
       )!.id
   )
-  expect((await invoke('releaseEngine')).ok).toBe(true)
+  expect((await invoke('clearCache', {})).ok).toBe(true)
+  expect((await invoke('switchAccount', { accountId })).ok).toBe(true)
   expect((await invoke('snapshot')).data.engine.status).toBe('stopped')
   expect(
     await app.evaluate(
@@ -1390,7 +1433,7 @@ test('keeps a 50k library virtualized and saves the complete selection to the lo
   await expect(page.getByLabel('内容排序')).toHaveCount(0)
   await expect(page.locator('.list-caption')).toContainText('50000 条内容')
   await page.getByRole('button', { name: '批量选择', exact: true }).click()
-  await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+  await page.getByRole('button', { name: '全选', exact: true }).click()
   await expect(page.getByText('已选 50000 条', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '取消抖音点赞', exact: true })).toBeEnabled()
   await page.getByRole('button', { name: '取消抖音点赞', exact: true }).click()
@@ -1402,8 +1445,8 @@ test('keeps a 50k library virtualized and saves the complete selection to the lo
   await expect(warning).toHaveCSS('color', 'rgb(255, 101, 101)')
   await confirmation.getByRole('button', { name: '取消', exact: true }).click()
   await installPlatform(accountId)
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
-  await expect(page.getByText('内容有更新，清空选择后刷新。')).toBeVisible()
+  expect((await collectFixture(accountId)).ok).toBe(true)
+  await expect(page.getByText('内容有更新，退出选择后刷新。')).toBeVisible()
   await expect(page.getByText('已选 50000 条', { exact: true })).toBeVisible()
   await expect(page.locator('.list-caption')).toContainText('50000 条内容')
   const frozenHeight = await page
@@ -1508,6 +1551,61 @@ test('persists playback position and preferences across restart and suppresses r
   await launch()
   expect((await invoke('snapshot')).data.playback.completed).toBe(true)
   await expect(page.getByRole('button', { name: '继续回看', exact: true })).toHaveCount(0)
+})
+
+test('keeps ten recent media details including the next video without extending their two-minute lifetime', async () => {
+  test.setTimeout(testTimeout(90000))
+  const { ids } = await prepareQueue(11)
+  const order = ids.toReversed()
+  const preferences = (await invoke('snapshot')).data.playbackPreferences
+  await invoke('playbackPreferences', { preferences: { ...preferences, continuous: false } })
+  const details = () =>
+    app.evaluate(() =>
+      ((globalThis as any).__mylikeTestCalls as string[])
+        .filter((url) => url.includes('/aweme/detail/'))
+        .map((url) => new URL(url).searchParams.get('aweme_id'))
+    )
+  const fixedTime = Date.now()
+  const clock = (elapsed: number) =>
+    page.evaluate((now) => {
+      Date.now = () => now
+    }, fixedTime + elapsed)
+  await clock(0)
+  await page.locator('.work-card').first().click()
+  await readyVideo(0)
+  await page.getByRole('button', { name: '显示播放队列', exact: true }).click()
+  const jump = (index: number) =>
+    changeVideo(
+      () => page.getByRole('button', { name: `播放队列第 ${index + 1} 条`, exact: true }).click(),
+      index
+    )
+  // Wait for each prefetch to reach the media loader before jumping away.
+  for (const index of [0, 2, 4, 6, 8]) {
+    if (index) await jump(index)
+    await expect
+      .poll(() =>
+        app.evaluate(
+          (_electron, id) =>
+            ((globalThis as any).__mediaRequests ?? []).includes(
+              `https://fixture.douyinvod.com/video-${id}.mp4`
+            ),
+          order[index + 1]!
+        )
+      )
+      .toBe(true)
+    expect(await details()).toEqual(order.slice(0, index + 2))
+  }
+  await clock(119_999)
+  await jump(0)
+  await jump(10)
+  await jump(0)
+  expect(await details()).toEqual(order)
+  // The first two were just used, so admitting the eleventh evicted the third.
+  await jump(1)
+  await expect.poll(details).toEqual([...order, order[2]])
+  await clock(120_000)
+  await jump(0)
+  await expect.poll(details).toEqual([...order, order[2], order[0], order[1]])
 })
 
 test('promotes the pending next-item prefetch without cancelling or repeating its detail request', async () => {
@@ -1654,15 +1752,165 @@ test('reuses the decoded next video without a second CDN request and releases de
   await expect
     .poll(() =>
       page.evaluate(() =>
-        (window as any).__createdVideos.every(
-          (v: HTMLVideoElement) => !v.isConnected && v.paused && !v.getAttribute('src')
-        )
+        (window as any).__createdVideos
+          .filter((v: HTMLVideoElement) => v.isConnected || !v.paused || v.getAttribute('src'))
+          .map((v: HTMLVideoElement) => ({
+            src: v.getAttribute('src'),
+            paused: v.paused,
+            connected: v.isConnected,
+            label: v.getAttribute('aria-label'),
+            ready: v.readyState
+          }))
       )
     )
-    .toBe(true)
+    .toEqual([])
+})
+
+test('keeps source resume banners separate and excludes only actually played works until released', async ({}, info) => {
+  test.setTimeout(testTimeout(100000))
+  const { accountId } = await prepareCollectedQueue(2)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const dialog = page.getByRole('dialog', { name: '随机播放', exact: true })
+  const checkbox = dialog.getByRole('checkbox', { name: '剔除已看' })
+  const folders = async () => (await invoke('localFolders', { accountId })).data
+  const previous = (await invoke('snapshot')).data.playback
+  await expect(button('继续回看')).toHaveCount(0)
+  await button('随机播放').click()
+  await checkbox.check()
+  await expect(dialog.locator('output')).toHaveText('范围内 2 条作品')
+  await dialog.getByRole('button', { name: '取消' }).click()
+  expect(await folders()).toEqual([])
+  await button('随机播放').click()
+  await checkbox.check()
+  await dialog.getByRole('button', { name: '开始播放' }).click()
+  await readyVideo(0)
+  await expect.poll(folders).toMatchObject([{ title: '已看', watched: true, count: 1 }])
+  const playing = (await invoke('snapshot')).data.playback
+  expect(playing.source).toBe('favorites')
+  await button('加入本地库').click()
+  const picker = page.getByRole('dialog', { name: '加入本地库', exact: true })
+  await picker.getByRole('button', { name: '新建' }).click()
+  await picker.getByRole('textbox').fill('保留')
+  await picker.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(picker).toHaveCount(0)
+  await button('返回内容库').click()
+  await expect(button('继续回看')).toBeVisible()
+  await button('喜欢').click()
+  await button('随机播放').click()
+  await expect(checkbox).toBeChecked()
+  await expect(dialog.locator('output')).toHaveText('范围内 1 条作品')
+  await expect(dialog.locator('.shuffle-watched label')).toHaveCSS('display', 'flex')
+  await screenshot(info.outputPath('shuffle-exclude.png'))
+  await dialog.getByRole('button', { name: '取消' }).click()
+  await button('继续回看').click()
+  await readyVideo(previous.index)
+  expect((await invoke('snapshot')).data.playback.queueId).toBe(previous.queueId)
+  await button('返回内容库').click()
+  await button('收藏').click()
+  await button('继续回看').click()
+  await readyVideo(0)
+  expect((await invoke('snapshot')).data.playback.queueId).toBe(playing.queueId)
+  await button('管理本地归类').click()
+  await expect(picker.getByText('已加入', { exact: true })).toHaveCount(2)
+  await picker.getByRole('checkbox', { name: '已看', exact: true }).check()
+  await screenshot(info.outputPath('pick-removed.png'))
+  await button('移出所选夹').click()
+  await button('确认移除').click()
+  await expect(button('管理本地归类')).toBeVisible()
+  const after = await invoke('localFolders', { accountId, workId: playing.work.id })
+  expect(after.data).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ title: '保留', included: true }),
+      expect.objectContaining({ title: '已看', included: false })
+    ])
+  )
+  await button('返回内容库').click()
+  await button('本地库').click()
+  // The random favorite and the resumed like can be different works.
+  const remaining = previous.work.id === playing.work.id ? 0 : 1
+  await chooseOption('本地文件夹', '已看 · ' + remaining)
+  await chooseOption('排序方式', '按观看顺序')
+  await expect(page.getByRole('combobox', { name: '年份筛选' })).toBeDisabled()
+  await expect(page.getByRole('combobox', { name: '月份筛选' })).toBeDisabled()
+  await chooseOption('排序方式', '按发布时间')
+  await expect(page.getByRole('combobox', { name: '年份筛选' })).toBeEnabled()
+  await button('管理文件夹').click()
+  await expect(page.getByText('系统文件夹', { exact: true })).toBeVisible()
+  await expect(button('删除 已看')).toHaveCount(0)
+  await expect(button('重命名 已看')).toHaveCount(0)
+})
+
+test('keeps three shuffle slots through card playback, folding, duplicate resume and explicit replacement', async ({}, info) => {
+  test.setTimeout(testTimeout(120000))
+  await prepareQueue(6)
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const dialog = page.getByRole('dialog', { name: '随机播放', exact: true })
+  const slots = async () =>
+    (await invoke('snapshot')).data.resumePoints.likes as { queueId: string; mode: string }[]
+  const start = async () => {
+    await button('随机播放').click()
+    await dialog.getByRole('button', { name: '开始播放' }).click()
+  }
+  const leave = async () => {
+    await readyVideo(0)
+    await button('返回内容库').click()
+    await expect(button('继续回看')).toBeVisible()
+  }
+  await start()
+  await leave()
+  const original = (await slots())[0]!.queueId
+  await page.locator('.work-card').first().click()
+  await leave()
+  await expect(page.locator('.resume-banner')).toContainText('点播')
+  await screenshot(info.outputPath('direct.png'))
+  await expect(button('点播')).toHaveAttribute('aria-pressed', 'true')
+  await button('随机').click()
+  await expect(button('随机队列 1')).toHaveAttribute('aria-pressed', 'true')
+  await expect(button('随机队列 2')).toBeDisabled()
+  await expect(page.locator('.resume-emblem circle')).toBeVisible()
+  await expect(page.locator('.resume-banner')).toContainText('随机')
+  await screenshot(info.outputPath('random.png'))
+  await button('折叠续播卡片').click()
+  await expect(page.locator('.resume-banner.folded')).toBeVisible()
+  await button('展开续播卡片').click()
+  await start()
+  await button('继续原队列').click()
+  await leave()
+  expect((await slots())[0]!.queueId).toBe(original)
+  for (let i = 0; i < 2; i++) {
+    await start()
+    await button('新建队列').click()
+    await leave()
+  }
+  await expect(button('随机队列 3')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.resume-modes button')).toHaveText(['随机', '点播'])
+  await button('随机队列 2').click()
+  await expect(button('随机队列 2')).toHaveAttribute('aria-pressed', 'true')
+  await button('点播').click()
+  await expect(page.locator('.resume-picker')).toHaveCount(0)
+  await button('随机').click()
+  await screenshot(info.outputPath('four-queues.png'))
+  const before = await slots()
+  await start()
+  await button('新建队列').click()
+  await expect(button('确认替换')).toBeDisabled()
+  await expect(dialog.locator('.queue-choice')).toHaveCount(3)
+  await dialog.locator('.queue-choice').first().click()
+  await screenshot(info.outputPath('replace.png'))
+  await button('确认替换').click()
+  await leave()
+  const after = await slots()
+  expect(after).toHaveLength(4)
+  expect(after.map((q) => q.queueId)).not.toContain(original)
+  expect(after.slice(1)).toEqual(before.filter((q) => q.queueId !== original))
+  await button('不再提示上次播放').click()
+  await button('移除队列').click()
+  await expect(button('随机队列 1')).toBeDisabled()
+  await expect(button('随机队列 3')).toHaveAttribute('aria-pressed', 'true')
 })
 
 test('shuffles an inclusive publication month range from the active library', async ({}, info) => {
+  test.setTimeout(testTimeout(90000))
   const { accountId, ids } = await prepareQueue(27)
   await app.evaluate(({ app }, ids) => {
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
@@ -1691,6 +1939,14 @@ test('shuffles an inclusive publication month range from the active library', as
   await expect(page.getByRole('button', { name: '顺序播放', exact: true })).toHaveCount(0)
   await expect(trigger).toHaveCSS('background-color', 'rgb(255, 100, 136)')
   await trigger.click()
+  const watched = dialog.getByRole('checkbox', { name: '剔除已看' })
+  await watched.check()
+  await expect(watched).toHaveCSS('box-shadow', 'none')
+  const mark = dialog.locator('.shuffle-watched .animated-check')
+  await expect(mark).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
+  await expect(mark.locator('polyline')).toHaveCSS('stroke-dashoffset', '42px')
+  await expect(mark.locator('path')).toHaveCSS('stroke-dashoffset', '60px')
+  await watched.uncheck()
   const total = dialog.locator('output')
   await expect(button('全部时间')).toHaveAttribute('aria-pressed', 'false')
   await expect(dialog.locator('header').getByRole('button', { name: '全部时间' })).toBeVisible()
@@ -1745,11 +2001,14 @@ test('shuffles an inclusive publication month range from the active library', as
   ).toMatchObject({ ok: true, data: { total: 12 } })
 })
 
-test('shows and copies the current local work link from the player', async () => {
+test('shows and copies the current local work link from the player', async ({}, info) => {
   await prepareQueue(2)
   const preferences = (await invoke('snapshot')).data.playbackPreferences
   await invoke('playbackPreferences', { preferences: { ...preferences, autoplay: false } })
-  await app.evaluate(({ clipboard }) => {
+  await app.evaluate(({ clipboard, shell }) => {
+    shell.openExternal = async (url) => {
+      ;(globalThis as any).__openedWork = url
+    }
     clipboard.writeText = async (value) => {
       ;(globalThis as any).__copiedWorkLink = value
     }
@@ -1768,6 +2027,9 @@ test('shows and copies the current local work link from the player', async () =>
   const firstLink = await expectedLink()
   await trigger.click()
   await expect(field).toHaveValue(firstLink)
+  await screenshot(info.outputPath('work-link.png'))
+  await dialog.getByRole('button', { name: '浏览器打开' }).click()
+  await expect.poll(() => app.evaluate(() => (globalThis as any).__openedWork)).toBe(firstLink)
   await dialog.getByRole('button', { name: '复制链接', exact: true }).click()
   await expect(dialog.getByRole('button', { name: '已复制', exact: true })).toBeVisible()
   expect(await app.evaluate(() => (globalThis as any).__copiedWorkLink)).toBe(firstLink)
@@ -1785,6 +2047,171 @@ test('shows and copies the current local work link from the player', async () =>
   await expect(dialog).toHaveCount(0)
 })
 
+test('extends visible small controls on manual gallery paging and hides them after idle', async () => {
+  const accountId = await addAccount()
+  await installPlatform(accountId)
+  await installMedia()
+  await app.evaluate(({ BrowserWindow }) => {
+    ;(globalThis as any).__mylikeGallery = true
+    ;(globalThis as any).__mylikeStaticGallery = true
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      .showInactive()
+  })
+  expect((await collectFixture(accountId)).ok).toBe(true)
+  await page.getByRole('button', { name: /测试视频：喜欢的日常/ }).click()
+  await expect(page.getByAltText('图集第 1 张')).toBeVisible()
+  await page.getByRole('button', { name: '小窗播放' }).click()
+  await expect(page.locator('.small-player')).toBeVisible()
+  await page.mouse.move(110, 440)
+  const shell = page.locator('.player-shell')
+  await expect(shell).toHaveAttribute('data-controls', '')
+  await page.getByRole('button', { name: '下一张', exact: true }).click()
+  await expect(page.getByAltText('图集第 2 张')).toBeVisible()
+  await page.waitForTimeout(1200)
+  await page.getByRole('button', { name: '上一张', exact: true }).click()
+  await page.waitForTimeout(1100)
+  expect(await shell.getAttribute('data-controls')).toBe('')
+  await page.keyboard.press('ArrowRight')
+  await expect(page.getByAltText('图集第 2 张')).toBeVisible()
+  await page.waitForTimeout(1100)
+  expect(await shell.getAttribute('data-controls')).toBe('')
+  await expect(shell).not.toHaveAttribute('data-controls', '', { timeout: 3500 })
+  await page.keyboard.press('ArrowLeft')
+  await expect(page.getByAltText('图集第 1 张')).toBeVisible()
+  expect(await shell.getAttribute('data-controls')).toBeNull()
+})
+
+test('keeps small playback independent of zoom and restores the same video on native close', async ({}, info) => {
+  await prepareQueue(3)
+  test.setTimeout(testTimeout(95000))
+  const prefs = (await invoke('snapshot')).data.playbackPreferences
+  await invoke('playbackPreferences', { preferences: { ...prefs, continuous: false, pauseOnBlur: true } })
+  await invoke('appPreferences', { preferences: { zoom: 1.13 } })
+  const state = () =>
+    app.evaluate(({ BrowserWindow }) => {
+      const w = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      return {
+        size: w.getSize(),
+        minimum: w.getMinimumSize(),
+        pin: w.isAlwaysOnTop(),
+        zoom: Math.round(w.webContents.getZoomFactor() * 100)
+      }
+    })
+  await page.locator('.work-card').first().click()
+  await readyVideo(0)
+  await page
+    .locator('video')
+    .first()
+    .evaluate((v) => (v.dataset.original = 'yes'))
+  await page.locator('video').first().dispatchEvent('dblclick')
+  expect(await page.evaluate(() => !!document.fullscreenElement)).toBe(false)
+  const original = await state()
+  // Windows rounds DIP bounds to whole physical pixels at fractional display scaling.
+  const checkSize = async (expected: number[]) => {
+    const actual = (await state()).size
+    expected.forEach((n, i) => expect(Math.abs(actual[i]! - n)).toBeLessThanOrEqual(1))
+  }
+  await page.getByRole('button', { name: '小窗播放' }).click()
+  await expect(page.locator('.small-player')).toBeVisible()
+  await checkSize([320, 480])
+  await expect(page.locator('.player-footer .small-tools button')).toHaveCount(2)
+  expect(
+    await page
+      .locator('.stage video')
+      .first()
+      .evaluate((v) => getComputedStyle(v).getPropertyValue('-webkit-app-region'))
+  ).not.toBe('drag')
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await expect
+    .poll(() =>
+      page
+        .locator('video')
+        .first()
+        .evaluate((v) => (v as HTMLVideoElement).paused)
+    )
+    .toBe(false)
+  expect(await state()).toMatchObject({ minimum: [240, 180], pin: true, zoom: 100 })
+  // Windows throttles rendering of hidden windows. Exercise the idle timer with real compositor frames.
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      .showInactive()
+  )
+  await page.mouse.move(110, 440)
+  await expect(page.locator('.small-player .player-footer')).toHaveCSS('opacity', '1')
+  await page.getByRole('button', { name: '取消置顶' }).click()
+  await expect.poll(async () => (await state()).pin).toBe(false)
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      .setSize(240, 180)
+  )
+  const resizedSmall = (await state()).size
+  expect(resizedSmall[0]).toBeLessThanOrEqual(244)
+  expect(resizedSmall[1]).toBeLessThanOrEqual(184)
+  await page.mouse.move(60, 160)
+  await page.screenshot({ path: info.outputPath('small.png') })
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      .close()
+  )
+  await expect(page.locator('.small-player')).toHaveCount(0)
+  await checkSize(original.size)
+  expect(await state()).toMatchObject({ pin: original.pin, minimum: original.minimum, zoom: original.zoom })
+  await expect(page.locator('video[data-original=yes]')).toHaveCount(1)
+  await page.getByRole('button', { name: '小窗播放' }).click()
+  await expect(page.locator('.small-player')).toBeVisible()
+  await checkSize(resizedSmall)
+  const restored = (await state()).size
+  expect(await state()).toMatchObject({ pin: true, zoom: 100 })
+  await page.mouse.move(100, 90)
+  const footer = page.locator('.small-player .player-footer')
+  await expect(footer).toHaveCSS('opacity', '0')
+  await page.mouse.move(110, 155)
+  await expect(footer).toHaveCSS('opacity', '1')
+  await expect(footer).toHaveCSS('opacity', '0', { timeout: 4000 })
+  await page.mouse.wheel(0, 120)
+  await readyVideo(1)
+  await expect(footer).toHaveCSS('opacity', '0')
+  await page.mouse.move(110, 60)
+  await expect(footer).toHaveCSS('opacity', '0')
+  await page.mouse.move(110, 150)
+  await expect(footer).toHaveCSS('opacity', '1')
+  expect((await state()).size).toEqual(restored)
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.small-player')).toHaveCount(0)
+  await page.keyboard.press('Control+0')
+  await expect.poll(async () => (await state()).zoom).toBe(100)
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.player-view')).toHaveCount(0)
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      .setSize(640, 450)
+  )
+  await expect.poll(() => page.evaluate(() => innerWidth)).toBeLessThan(650)
+  await screenshot(info.outputPath('compact.png'))
+  await invoke('appPreferences', { preferences: { zoom: 1.5 } })
+  await expect.poll(() => page.evaluate(() => innerWidth)).toBeLessThan(435)
+  await expect(page.locator('.range-play-actions').first()).toBeVisible()
+  expect(
+    await page
+      .locator('.library-scroll')
+      .first()
+      .evaluate((n) => n.scrollWidth - n.clientWidth)
+  ).toBeLessThanOrEqual(1)
+  await expect(page.locator('.resume-emblem')).toBeVisible()
+  await screenshot(info.outputPath('large.png'))
+  await page.mouse.move(120, 100)
+  await page.keyboard.down('Control')
+  await page.mouse.wheel(0, 120)
+  await page.keyboard.up('Control')
+  await expect.poll(async () => (await state()).zoom).toBe(145)
+  await page.keyboard.press('Control+=')
+  await expect.poll(async () => (await state()).zoom).toBe(150)
+})
 test('keeps clean screen across tracks and restores the queue, layout and fullscreen without resizing controls', async ({}, info) => {
   await prepareQueue(3)
   const preferences = (await invoke('snapshot')).data.playbackPreferences
@@ -1917,7 +2344,8 @@ test('keeps the latest track and reads comment pages and replies in-app without 
   await secondToggle.scrollIntoViewIfNeeded()
   const top = (await second.boundingBox())!.y
   await secondToggle.click()
-  await expect(second.getByText('楼中楼回复一')).toBeVisible()
+  await expect(secondToggle).toHaveCount(0)
+  await expect(second.locator('+ .comment-thread')).toContainText('楼中楼回复一')
   await expect.poll(async () => Math.abs((await second.boundingBox())!.y - top)).toBeLessThan(2)
   await app.evaluate(() => {
     ;(globalThis as any).__commentPageFailed = true
@@ -1928,13 +2356,20 @@ test('keeps the latest track and reads comment pages and replies in-app without 
     node.scrollTop = node.scrollHeight
   })
   await expect(comments.getByRole('alert')).toBeVisible()
-  await expect(comments.getByText('测试评论 ' + ids[2], { exact: true })).toBeVisible()
+  // Recycling the parent must not discard the two pages of expanded replies.
+  const firstComment = comments.getByText('测试评论 ' + ids[2], { exact: true })
+  await expect(firstComment).toHaveCount(0)
   await app.evaluate(() => {
     ;(globalThis as any).__commentPageFailed = false
   })
   await comments.getByRole('button', { name: '重试', exact: true }).click()
   await expect(comments.getByText('第二页评论')).toBeVisible()
-  await expect(comments.getByText('测试评论 ' + ids[2], { exact: true })).toHaveCount(1)
+  await comments.locator('.comments-scroll').evaluate((node) => {
+    node.scrollTop = 0
+  })
+  await expect(firstComment).toBeVisible()
+  await expect(comments.getByText('楼中楼回复二')).toBeVisible()
+  await expect(sticker).toHaveAttribute('src', 'https://fixture.douyinpic.com/comment-sticker.gif')
   const calls = (await app.evaluate(() => (globalThis as any).__mylikeTestCalls as string[]))
     .map((url) => new URL(url))
     .filter((url) => url.pathname.includes('/comment/list/'))
@@ -2611,7 +3046,10 @@ test('overlays expandable captions, selects speeds with a popup and highlights t
 })
 
 test('confirms a single unlike from playback, pauses media and retains the fixed queue metadata', async ({}, info) => {
-  const { accountId } = await prepareQueue()
+  const { accountId, ids } = await prepareQueue()
+  await app.evaluate((_electron, id) => {
+    ;(globalThis as any).__mylikeDiggState = { [id]: 1 }
+  }, ids.at(-1)!)
   await page.locator('.work-card').first().click()
   await readyVideo()
   await page.getByRole('button', { name: '取消当前点赞', exact: true }).click()
@@ -2632,6 +3070,9 @@ test('confirms a single unlike from playback, pauses media and retains the fixed
     new URLSearchParams(await app.evaluate(() => (globalThis as any).__mylikeUnlikeBody)).get('aweme_id')
   ).toBe(before.work.id)
   await expect(page.getByRole('button', { name: /点赞任务/ })).toHaveCount(0)
+  await changeVideo(() => page.getByRole('button', { name: '下一条', exact: true }).click(), 1)
+  await changeVideo(() => page.getByRole('button', { name: '上一条', exact: true }).click(), 0)
+  await expect(page.locator('.like-control')).toHaveAccessibleName('点赞当前作品')
   await page.getByRole('button', { name: '返回内容库', exact: true }).click()
   await page.getByRole('button', { name: '任务', exact: true }).click()
   await expect(page.getByRole('heading', { name: '任务', exact: true })).toBeVisible()
@@ -2654,6 +3095,11 @@ test('remembers only confirmed single-unlike choices and restores confirmation f
   await unlike.click()
   await expect(modal.getByRole('checkbox', { name: '下次不再提示', exact: true })).not.toBeChecked()
   await modal.getByRole('checkbox', { name: '下次不再提示', exact: true }).check()
+  await expect(modal.locator('.animated-check polyline')).toHaveCSS('stroke-dashoffset', '42px')
+  const primary = modal.getByRole('button', { name: '确认取消抖音点赞', exact: true })
+  await primary.hover()
+  await expect(primary.locator('.action-label')).toBeVisible()
+  await expect(primary).toHaveCSS('scale', 'none')
   await screenshot(info.outputPath('single-unlike-remember.png'))
   await modal.getByRole('button', { name: '确认取消抖音点赞', exact: true }).click()
   await expect.poll(async () => (await invoke('snapshot')).data.playbackPreferences.confirmUnlike).toBe(false)
@@ -2673,10 +3119,10 @@ test('remembers only confirmed single-unlike choices and restores confirmation f
   await installPlatform(accountId)
   await installMedia()
   await page.getByRole('button', { name: '批量选择', exact: true }).click()
-  await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+  await page.getByRole('button', { name: '全选', exact: true }).click()
   await page.getByRole('button', { name: '取消抖音点赞', exact: true }).click()
   await expect(modal).toBeVisible()
-  await expect(modal.getByRole('checkbox', { name: '下次不再提示', exact: true })).toHaveCount(0)
+  await expect(modal.getByRole('checkbox', { name: '下次不再提示', exact: true })).not.toBeChecked()
   await modal.getByRole('button', { name: '取消', exact: true }).click()
   await page.getByRole('button', { name: '退出选择', exact: true }).click()
   await page.locator('.work-card').first().click()
@@ -2783,7 +3229,7 @@ test('fills the app with media, collapses navigation without reloading video, an
   await page.getByRole('button', { name: '返回内容库', exact: true }).click()
   await expect
     .poll(() => page.locator('.sidebar-region').evaluate((node) => node.getBoundingClientRect().width))
-    .toBeGreaterThan(150)
+    .toBe(156)
 })
 
 for (const kind of ['video', 'image', 'live'] as const) {
@@ -2972,20 +3418,11 @@ test('keeps dashboard totals independent of filters and clears data on account s
   await page.getByRole('button', { name: '仪表盘', exact: true }).click()
   await expect(page.getByRole('heading', { name: '仪表盘', exact: true })).toBeVisible()
   const overview = page.getByRole('region', { name: '账号与本地概览' })
-  await expect(overview.getByRole('heading', { name: '你好，我的测试账号' })).toBeVisible()
-  await expect(overview.getByRole('group', { name: '本地内容', exact: true })).toContainText('6')
+  await expect(overview.getByRole('heading', { name: /^(早上|下午|晚上)好，我的测试账号/ })).toBeVisible()
+  await expect(overview.getByRole('group', { name: '收录作品', exact: true })).toContainText('6')
   await expect(overview.getByRole('group', { name: '视频', exact: true })).toContainText('6')
-  await expect(overview).toHaveCSS('grid-template-areas', '"identity metrics art"')
-  await expect(page.getByRole('heading', { name: '往年今日' })).toHaveCount(0)
-  const mark = page.locator('.dashboard-hero-art .brand-image')
-  await expect(mark).toHaveCSS('animation-name', 'none')
-  await page.emulateMedia({ reducedMotion: 'no-preference' })
-  await expect(mark).toHaveCSS('animation-name', 'dashboard-breathe')
-  const glow = page.locator('.dashboard-hero-art')
-  const glowMotion = () => glow.evaluate((node) => getComputedStyle(node, '::before').animationName)
-  await expect.poll(glowMotion).toBe('dashboard-glow')
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await expect.poll(glowMotion).toBe('none')
+  await expect(overview).toHaveCSS('background-image', /horizon-.+\.svg/)
+  await expect(page.getByRole('region', { name: '往年今日' })).toHaveCount(0)
   await screenshot(info.outputPath('dashboard-dark.png'))
   await expect(page.getByRole('button', { name: '洗牌回看', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '继续播放', exact: true })).toHaveCount(0)
@@ -2999,13 +3436,13 @@ test('keeps dashboard totals independent of filters and clears data on account s
   await page.getByRole('button', { name: '仪表盘', exact: true }).click()
   const second = await invoke('createAccount', { name: '空账号' })
   expect(second.ok).toBe(true)
-  await expect(page.getByRole('combobox', { name: '当前账号', exact: true })).toHaveText('空账号(未核验)')
-  await expect(page.getByRole('group', { name: '本地内容', exact: true })).toContainText('0')
+  await expect(page.getByRole('combobox', { name: '当前账号', exact: true })).toHaveText('空账号未核验')
+  await expect(page.getByRole('group', { name: '收录作品', exact: true })).toContainText('0')
   expect((await invoke('libraryOverview', { accountId })).error.code).toBe('ACCOUNT_CHANGED')
   await page.getByRole('button', { name: '切换主题', exact: true }).click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(920, 640))
-  await expect(overview).toHaveCSS('grid-template-areas', '"identity art" "metrics metrics"')
+  await expect(overview).toHaveCSS('background-image', /\.svg#day/)
   await expect(overview.getByRole('group', { name: '数据占用', exact: true })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true)
   await screenshot(info.outputPath('dashboard-light-small.png'))
@@ -3023,8 +3460,20 @@ test('shows a concise dashboard onboarding entry without starting a browser or t
 test('matches native caption colors across themes and playback, scopes collection to the library and shows real metadata usage', async ({}, info) => {
   test.setTimeout(testTimeout(90000))
   const { accountId } = await prepareQueue(3)
+  const accountButton = page.getByRole('combobox', { name: '当前账号' })
+  await expect(accountButton.locator('strong')).toHaveText('我的测试账号')
+  await expect(accountButton.locator('small')).toHaveText('测试用户')
   await expect(page.locator('html')).toHaveCSS('background-color', 'rgb(24, 24, 24)')
-  await expect(page.locator('.sidebar')).toHaveCSS('background-color', 'rgb(28, 28, 28)')
+  await expect(page.locator('.sidebar')).toHaveCSS('border-right-color', 'rgb(54, 54, 54)')
+  const activeNav = page.locator('.nav-item[aria-current="page"]')
+  await expect(activeNav).toHaveCSS('color', 'rgb(255, 100, 136)')
+  await expect(activeNav).toHaveCSS('background-color', /0\.09\)$/)
+  await expect(page.locator('.sidebar nav')).toHaveCSS('row-gap', '7px')
+  await expect(page.locator('.sidebar nav svg[fill="currentColor"]')).toHaveCount(6)
+  await expect(page.locator('.sidebar')).toHaveCSS('background-color', 'rgb(28, 28, 27)')
+  await expect(page.locator('.sidebar .brand-image')).toHaveCSS('width', '68px')
+  await expect(page.locator('.nav-label')).toHaveText(['仪表盘', '本地库', '喜欢', '收藏', '任务', '设置'])
+  await expect(page.locator('.nav-label').first()).toBeVisible()
   await app.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows().find((win) =>
       win.webContents.getURL().startsWith('mylike://ui/')
@@ -3041,7 +3490,10 @@ test('matches native caption colors across themes and playback, scopes collectio
   expect(await theme.evaluate((node) => !!node.closest('.sidebar-account-area'))).toBe(true)
   await theme.click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
-  await expect.poll(caption).toMatchObject({ color: '#f7f8fb', symbolColor: '#202436' })
+  await expect(activeNav).toHaveCSS('color', 'rgb(230, 59, 105)')
+  await expect(page.locator('.sidebar')).toHaveCSS('background-color', 'rgb(243, 244, 248)')
+  await expect(activeNav).toHaveCSS('background-color', /0\.09\)$/)
+  await expect.poll(caption).toMatchObject({ color: '#f2f3f7', symbolColor: '#202436' })
   expect(
     await theme.evaluate(
       (node) =>
@@ -3077,15 +3529,24 @@ test('matches native caption colors across themes and playback, scopes collectio
   await screenshot(info.outputPath('dashboard-usage-light.png'))
   await theme.click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'classic')
-  await expect(page.locator('html')).toHaveCSS('background-color', 'rgb(16, 16, 20)')
-  await expect(page.locator('.sidebar')).toHaveCSS('background-color', 'rgb(20, 20, 25)')
-  await expect(page.locator('.dashboard-chart-card').first()).toHaveCSS('background-color', 'rgb(25, 25, 31)')
-  await expect.poll(caption).toMatchObject({ color: '#101014', symbolColor: '#ececf2' })
+  await expect(page.locator('html')).toHaveCSS('background-color', 'rgb(19, 19, 26)')
+  await expect(activeNav).toHaveCSS('background-color', /0\.09\)$/)
+  await expect(page.locator('.sidebar')).toHaveCSS('border-right-color', 'rgb(43, 43, 49)')
+  await expect(page.locator('.sidebar')).toHaveCSS('background-color', 'rgb(26, 26, 33)')
+  await expect(page.getByRole('region', { name: '作品年份分布' })).toHaveCSS(
+    'background-color',
+    'rgb(43, 43, 49)'
+  )
+  await expect.poll(caption).toMatchObject({ color: '#13131a', symbolColor: '#ececf2' })
+  await screenshot(info.outputPath('dashboard-classic.png'))
   await theme.click()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  await expect(page.locator('html')).toHaveCSS('background-color', 'rgb(24, 24, 24)')
+  await expect(page.locator('.sidebar')).toHaveCSS('border-right-color', 'rgb(54, 54, 54)')
   await expect.poll(caption).toMatchObject({ color: '#181818', symbolColor: '#f2f2f2' })
   for (const name of ['作品年份分布', '作者收录排行']) {
     const chart = page.getByRole('region', { name })
-    await expect(chart).toHaveCSS('background-color', 'rgb(28, 28, 28)')
+    await expect(chart).toHaveCSS('background-color', 'rgb(54, 54, 54)')
     await expect(chart).toHaveCSS('border-top-color', 'rgb(54, 54, 54)')
   }
   await screenshot(info.outputPath('dashboard-dark.png'))
@@ -3093,17 +3554,16 @@ test('matches native caption colors across themes and playback, scopes collectio
   await page.locator('.work-card').first().click()
   await readyVideo()
   await expect(page.locator('.player-footer')).toHaveCSS('background-color', 'rgb(24, 24, 24)')
-  await expect(page.locator('.stage')).toHaveCSS('background-image', /rgb\(36, 36, 36\).*rgb\(28, 28, 28\)/)
+  await expect(page.locator('.stage')).toHaveCSS('background-color', 'rgb(24, 24, 24)')
   await expect.poll(caption).toMatchObject({ color: '#181818', symbolColor: '#f2f2f2' })
   await screenshot(info.outputPath('player-dark.png'))
   await page.getByRole('button', { name: '返回内容库', exact: true }).click()
   await theme.click()
-  await expect.poll(caption).toMatchObject({ color: '#f7f8fb', symbolColor: '#202436' })
-  await theme.click()
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'classic')
+  await expect.poll(caption).toMatchObject({ color: '#f2f3f7', symbolColor: '#202436' })
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
   await page.getByRole('button', { name: '喜欢', exact: true }).click()
   await expect(page.locator('.page-header .collection-controls')).toBeVisible()
-  await screenshot(info.outputPath('library-classic.png'))
+  await screenshot(info.outputPath('library-light-controls.png'))
   await page.locator('.work-card').first().click()
   await readyVideo()
   await expect.poll(caption).toMatchObject({ color: '#111113', symbolColor: '#ececf2' })
@@ -3115,7 +3575,12 @@ test('matches native caption colors across themes and playback, scopes collectio
   ).toBe('rgba(0, 0, 0, 0)')
   await screenshot(info.outputPath('player-plain-controls.png'))
   await page.getByRole('button', { name: '返回内容库', exact: true }).click()
-  await expect.poll(caption).toMatchObject({ color: '#101014', symbolColor: '#ececf2' })
+  await expect.poll(caption).toMatchObject({ color: '#f2f3f7', symbolColor: '#202436' })
+  await theme.click()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'classic')
+  await expect(page.locator('.library-scroll h1')).toHaveCSS('clip-path', 'inset(50%)')
+  await expect(page.locator('.library-scroll .page-header')).toHaveCSS('padding-top', '12px')
+  await screenshot(info.outputPath('library-classic.png'))
   await app.close()
   await launch()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'classic')
@@ -3126,7 +3591,7 @@ test('matches native caption colors across themes and playback, scopes collectio
         .getBackgroundColor()
         .toLowerCase()
     )
-  ).toBe('#101014')
+  ).toBe('#13131a')
 })
 
 test('uses themed dropdowns with keyboard selection, disabled options and bounded popovers at small sizes', async ({}, info) => {
@@ -3157,11 +3622,10 @@ test('uses themed dropdowns with keyboard selection, disabled options and bounde
   await disabled.click({ force: true })
   expect((await invoke('snapshot')).data.playbackPreferences.shortcuts.playPause).toBe('Space')
   await page.keyboard.press('Escape')
-  await page.getByRole('combobox', { name: '外观主题', exact: true }).click()
-  const themes = page.getByRole('listbox', { name: '外观主题', exact: true }).getByRole('option')
+  const themes = page.getByRole('group', { name: '外观主题', exact: true }).getByRole('button')
   await expect(themes).toHaveText(['白天模式', '经典模式', '黑夜模式'])
-  await themes.getByText('经典模式', { exact: true }).click()
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'classic')
+  await themes.getByText('白天模式', { exact: true }).click()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
   const account = page.getByRole('combobox', { name: '当前账号', exact: true })
   for (const zoom of [1, 1.5]) {
     await app.evaluate(
@@ -3199,7 +3663,7 @@ test('uses themed dropdowns with keyboard selection, disabled options and bounde
   await page.getByRole('button', { name: '喜欢', exact: true }).click()
   await month.click()
   await screenshot(info.outputPath('dropdown-light.png'))
-  await page.getByRole('heading', { name: '喜欢的内容', exact: true }).click()
+  await page.getByRole('searchbox', { name: '搜索内容' }).click()
   await expect(page.getByRole('listbox')).toHaveCount(0)
   await expect(page.locator('select')).toHaveCount(0)
 })
@@ -3278,6 +3742,14 @@ test('keeps the playlist clear of native window controls while resizing, maximiz
 test('provides readable collection actions and resume banner, unified help links and direct account renaming', async ({}, info) => {
   const { accountId } = await prepareQueue(3)
   const collect = page.getByRole('group', { name: '喜欢采集操作' })
+  const first = collect.getByRole('button', { name: '更新顶部' }),
+    next = collect.getByRole('button', { name: '向下采集' })
+  const icon = first.locator('svg')
+  const before = await icon.boundingBox()
+  await first.hover()
+  expect(await icon.boundingBox()).toEqual(before)
+  const firstBox = (await first.boundingBox())!
+  expect((await next.boundingBox())!.x).toBeGreaterThan(firstBox.x + firstBox.width)
   const box = await collect.boundingBox()
   expect(box!.width).toBeGreaterThanOrEqual(160)
   expect(box!.height).toBeGreaterThanOrEqual(32)
@@ -3294,9 +3766,15 @@ test('provides readable collection actions and resume banner, unified help links
   await screenshot(info.outputPath('readable-library.png'))
   await page.getByRole('button', { name: '常见问题', exact: true }).click()
   await expect(page.getByRole('heading', { name: '常见问题', exact: true }).first()).toBeVisible()
-  await page.getByText('需要一直登录吗？', { exact: true }).click()
-  await expect(page.locator('details[open]')).toContainText('按需检查登录情况')
-  await expect(page.locator('details[open]')).toContainText('需要登录时应用会提示')
+  await expect(page.locator('.help-page summary')).toHaveCount(8)
+  const searchHelp = page.getByText('怎么在搜索框里按时间找作品？', { exact: true })
+  await searchHelp.click()
+  await expect(page.locator('details[open]')).toContainText('*/11/30')
+  await searchHelp.click()
+  await page.getByText('「核验状态」有什么用？为什么核验通过后还有「待确认」？', { exact: true }).click()
+  await expect(page.locator('details[open]')).toContainText('检查结果')
+  await expect(page.locator('details[open]')).toContainText('不要重复提交')
+  await screenshot(info.outputPath('help.png'))
   for (const question of [
     '怎样搜索和按时间回看？',
     '播放时怎么点赞或收藏？',
@@ -3316,13 +3794,11 @@ test('provides readable collection actions and resume banner, unified help links
   await expect
     .poll(() => app.evaluate(() => (globalThis as any).__projectUrls))
     .toEqual(['https://github.com/Hannah2227/douyin-favorite-MyLike'])
-  await page.getByRole('button', { name: '修改账号名称', exact: true }).click()
+  await chooseOption('当前账号', '修改账号名称')
   const dialog = page.getByRole('dialog', { name: '修改账号名称', exact: true })
   await dialog.getByRole('textbox', { name: '本地账号名称', exact: true }).fill('自定义名称')
   await dialog.getByRole('button', { name: '保存名称', exact: true }).click()
-  await expect(page.getByRole('combobox', { name: '当前账号', exact: true })).toHaveText(
-    '自定义名称(测试用户)'
-  )
+  await expect(page.getByRole('combobox', { name: '当前账号', exact: true })).toHaveText('自定义名称测试用户')
   expect((await invoke('snapshot')).data.accounts.find((a: any) => a.id === accountId)).toMatchObject({
     name: '自定义名称',
     nickname: '测试用户'
@@ -3334,7 +3810,8 @@ test('synchronizes favorite folders through the page SDK, restores folder cursor
   test.setTimeout(testTimeout(120000))
   const { accountId } = await prepareQueue(3)
   await page.getByRole('button', { name: '收藏', exact: true }).click()
-  await expect(page.locator('.page-header .collection-controls')).toHaveCount(0)
+  await expect(page.locator('.page-header .collection-controls')).toBeVisible()
+  await expect(page.getByRole('group', { name: '喜欢采集操作' })).toHaveCount(0)
   await app.evaluate(() => {
     ;(globalThis as any).__favoriteHold = true
   })
@@ -3435,6 +3912,18 @@ test('pauses favorite sync on rate limits without changing likes or blindly retr
   expect((await invoke('query', { accountId, source: 'favorites' })).data.total).toBe(0)
 })
 
+test('keeps the measured minimum size across repeated launches with window memory enabled', async () => {
+  const size = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getSize())
+  expect((await invoke('appPreferences', { preferences: { rememberWindow: true } })).ok).toBe(true)
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(640, 450))
+  const before = await size()
+  for (let i = 0; i < 3; i++) {
+    await app.close()
+    await launch()
+    expect(await size()).toEqual(before)
+  }
+})
+
 test('persists general and playback settings, restores a visible window, and shows simplified account and storage settings', async ({}, info) => {
   test.setTimeout(testTimeout(90000))
   await addAccount()
@@ -3453,7 +3942,8 @@ test('persists general and playback settings, restores a visible window, and sho
   await expect(page.getByRole('heading', { name: '播放偏好', exact: true })).toBeHidden()
   await page.getByRole('button', { name: '清空设置搜索' }).click()
   await chooseOption('启动时打开', '仪表盘')
-  await chooseOption('界面缩放', '110%')
+  await expect(page.getByRole('slider', { name: '界面缩放' })).toHaveAttribute('step', '5')
+  await page.getByRole('slider', { name: '界面缩放' }).fill('110')
   await expect
     .poll(() =>
       app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.webContents.getZoomFactor())
@@ -3490,9 +3980,9 @@ test('persists general and playback settings, restores a visible window, and sho
   await page.getByLabel('失焦时暂停', { exact: true }).check()
   await chooseOption('快进后退步长', '30 秒')
   await page.getByRole('button', { name: '数据与存储', exact: true }).click()
-  await expect(page.getByRole('heading', { name: '数据与备份', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '数据与存储', exact: true })).toBeVisible()
   const storage = page.locator('#settings-storage')
-  await expect(storage.locator('.diagnostics dt')).toHaveText(['数据目录', '元数据文件', '数据库备份'])
+  await expect(storage.locator('.diagnostics dt')).toHaveText(['数据目录', '元数据文件'])
   expect(await storage.locator('.data-path').getAttribute('title')).toBeNull()
   for (const name of ['立即备份数据库', '检查数据库完整性', '清理页面缓存'])
     await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
@@ -3500,7 +3990,9 @@ test('persists general and playback settings, restores a visible window, and sho
   await expect(page.getByRole('button', { name: '导入元数据', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '导出全部本地内容', exact: true })).toHaveCount(0)
   const storageActions = page.locator('#settings-storage .panel-actions').getByRole('button')
-  await expect(storageActions).toHaveText(['更改目录'])
+  await expect(storageActions).toHaveText(['更改目录', '清理缓存'])
+  await storageActions.last().click()
+  await expect(page.getByText('缓存已清理，重新浏览时会按需加载。')).toBeVisible()
   await expect(storageActions.first()).toBeEnabled()
   await expect(page.getByRole('button', { name: '关于', exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: '账号', exact: true }).click()
@@ -3667,7 +4159,7 @@ test('shows compact task cards with direct controls and clear errors at small si
   await page.getByRole('button', { name: '任务', exact: true }).click()
   for (const label of ['自动采集任务', '收藏同步']) {
     const card = page.getByRole('region', { name: label, exact: true })
-    await expect(card.getByRole('button')).toHaveText(['更新顶部', '向下采集', '停止'])
+    await expect(card.getByRole('button')).toHaveText(['更新顶部', '向下采集'])
   }
   await expect(page.getByRole('button', { name: '核验状态', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '喜欢：采集一页', exact: true })).toHaveCount(0)
@@ -3719,7 +4211,7 @@ test('searches dates on Enter and opens all past media types from the dashboard 
       '0': { status_code: 0, aweme_list: rows, max_cursor: '0', has_more: 0 }
     }
   }, rows)
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
+  expect((await collectFixture(accountId)).ok).toBe(true)
   const searchBox = page.getByRole('searchbox', { name: '搜索内容' })
   const count = page.locator('.list-caption')
   await expect(count).toContainText('9 条内容')
@@ -3733,8 +4225,11 @@ test('searches dates on Enter and opens all past media types from the dashboard 
 
   await page.getByRole('button', { name: '仪表盘', exact: true }).click()
   const anniversary = page.getByRole('region', { name: '往年今日', exact: true })
-  await expect(anniversary.getByRole('button')).toHaveCount(5)
+  const previews = anniversary.locator('.memory-tabs button')
+  await expect(previews).toHaveCount(5)
+  await previews.nth(0).click()
   await expect(anniversary.getByRole('img', { name: '图集', exact: true })).toHaveCount(1)
+  await previews.nth(1).click()
   const liveBadge = anniversary.getByRole('img', { name: '实况', exact: true })
   await expect(liveBadge.locator('circle')).toHaveCount(2)
   await expect(liveBadge.locator('[stroke-dasharray]')).toHaveCount(0)
@@ -3742,7 +4237,7 @@ test('searches dates on Enter and opens all past media types from the dashboard 
   await screenshot(info.outputPath('dashboard-anniversary.png'))
   await anniversary.getByRole('button').first().click()
   await expect(searchBox).toHaveValue(search)
-  await expect(page.getByRole('button', { name: '全部内容', exact: true })).toHaveAttribute(
+  await expect(page.getByRole('button', { name: '全部', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true'
   )
@@ -3769,13 +4264,14 @@ test('opens filtered likes from the dashboard year and author charts', async ({}
     .poll(async () => (await invoke('snapshot')).data.favorites?.status, { timeout: 40000 })
     .toBe('completed')
   await page.getByRole('button', { name: '仪表盘', exact: true }).click()
-  await expect(page.getByRole('group', { name: '本地内容', exact: true })).toContainText('12')
+  await expect(page.getByRole('group', { name: '收录作品', exact: true })).toContainText('12')
   const overview = (await invoke('libraryOverview', { accountId })).data
   expect(overview).toMatchObject({ likes: 12, favorites: 3, overlap: 3, folders: 2 })
   expect(overview.years.reduce((sum: number, day: { count: number }) => sum + day.count, 0)).toBe(12)
   await expect(page.getByRole('region', { name: '内容来源分布' })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: '任务动态', exact: true })).toHaveCount(0)
   await screenshot(info.outputPath('dashboard-complete.png'))
+  await page.getByRole('button', { name: '按年', exact: true }).click()
   await page.getByRole('region', { name: '作品年份分布' }).scrollIntoViewIfNeeded()
   const authors = page.getByRole('region', { name: '作者收录排行' })
   await expect(authors.getByRole('heading', { name: '作者榜' })).toBeVisible()
@@ -3785,13 +4281,10 @@ test('opens filtered likes from the dashboard year and author charts', async ({}
   for (const chart of [authors, page.getByRole('region', { name: '作品年份分布' })]) {
     const size = (await chart.boundingBox())!
     expect(size.width / fullWidth).toBeCloseTo(1, 2)
-    expect(size.height).toBeLessThan(195)
-    await expect(chart.locator('.collection-chart')).toHaveCSS('height', '112px')
-    await expect(chart.locator('.chart-column i').first()).toHaveCSS('background-color', 'rgb(255, 100, 136)')
+    expect(size.height).toBeLessThan(330)
+    await expect(chart.locator('i').first()).toBeVisible()
   }
-  expect(await authors.evaluate((node) => node.previousElementSibling?.getAttribute('aria-label'))).toBe(
-    '作品年份分布'
-  )
+  await expect(authors.locator('.leader').first()).toContainText('测试作者')
   await authors.scrollIntoViewIfNeeded()
   await screenshot(info.outputPath('dashboard-trends.png'))
 
@@ -3807,6 +4300,7 @@ test('opens filtered likes from the dashboard year and author charts', async ({}
   await page.getByRole('searchbox', { name: '搜索内容' }).press('Enter')
   await chooseOption('排序方式', '按点赞时间')
   await page.getByRole('button', { name: '仪表盘', exact: true }).click()
+  await page.getByRole('button', { name: '按年', exact: true }).click()
   const yearBar = page.getByRole('button', { name: '查看 2023 年 · 12 条喜欢' })
   await yearBar.focus()
   await yearBar.press('Enter')
@@ -3820,6 +4314,57 @@ test('opens filtered likes from the dashboard year and author charts', async ({}
   await expect(page.getByRole('heading', { name: '收藏的内容', exact: true })).toBeVisible()
 })
 
+test('aligns the activity chart, counts and filters at desktop and compact sizes', async ({}, info) => {
+  const id = await addAccount()
+  const year = await app.evaluate(({ app }, id) => {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
+    const { join } = process.getBuiltinModule('node:path') as typeof import('node:path')
+    const db = new DatabaseSync(join(app.getPath('userData'), 'mylike.sqlite'))
+    const year = new Date().getFullYear() - 1
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      const work = db.prepare("INSERT INTO works VALUES(?,?,?,?,NULL,'video',0)")
+      const like = db.prepare('INSERT INTO account_items VALUES(?,?,?,1)')
+      let index = 1000
+      for (const [m, n] of [18, 37, 28, 52, 49, 93, 105, 122, 80, 0, 74, 108].entries()) {
+        for (let i = 0; i < n; i++) {
+          const key = String(++index)
+          work.run(key, '作品' + key, '作者 ' + ((i % 14) + 1), new Date(year, m, 15).getTime() / 1000)
+          like.run(id, key, Date.now())
+        }
+      }
+      db.exec('COMMIT')
+    } finally {
+      db.close()
+    }
+    return year
+  }, id)
+  await page.getByRole('button', { name: '仪表盘', exact: true }).click()
+  await page.getByRole('button', { name: '按月', exact: true }).click()
+  await page.getByRole('button', { name: '上一年', exact: true }).click()
+  const bars = page.locator('.chart-column')
+  await expect(bars).toHaveCount(12)
+  await expect(page.locator('.chart-column[data-peak] strong')).toHaveText('122')
+  await expect(page.locator('.chart-column[data-empty] strong')).toHaveText('0')
+  await expect(page.locator('.notice.toast')).toBeHidden()
+  await screenshot(info.outputPath('monthly.png'))
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().startsWith('mylike://ui/'))!
+      .setSize(640, 450)
+  )
+  await page.locator('.activity-card').scrollIntoViewIfNeeded()
+  await expect
+    .poll(() => page.locator('.dashboard-scroll').evaluate((n) => n.scrollWidth - n.clientWidth))
+    .toBeLessThanOrEqual(1)
+  await expect
+    .poll(() => page.locator('.collection-chart').evaluate((n) => n.scrollWidth - n.clientWidth))
+    .toBeLessThanOrEqual(1)
+  await screenshot(info.outputPath('compact.png'))
+  await bars.nth(7).click()
+  await expect(page.getByRole('combobox', { name: '年份筛选' })).toHaveText(year + ' 年')
+  await expect(page.locator('.list-caption')).toContainText('122 条内容')
+})
 test('pages dashboard authors and activity months and opens the selected likes', async ({}, info) => {
   test.setTimeout(testTimeout(90000))
   const accountId = await addAccount()
@@ -3852,48 +4397,52 @@ test('pages dashboard authors and activity months and opens the selected likes',
   const authors = page.getByRole('region', { name: '作者收录排行' })
   const authorPager = authors.getByRole('group', { name: '作者榜分页' })
   const authorBars = authors.getByRole('button', { name: /^查看 作者/ })
-  await expect(authorBars).toHaveCount(6)
+  await expect(authorBars).toHaveCount(10)
   await expect(authorBars.first()).toHaveAccessibleName('查看 作者 01 · 1 条喜欢')
-  await expect(authorBars.first().locator('.chart-label')).toHaveCSS('font-size', '11px')
-  await expect(authorBars.first().locator('strong')).toHaveCSS('font-size', '12px')
-  await expect(authorPager).toContainText('1 / 10')
+  await expect(authorBars.first().locator('strong')).toHaveText('作者 01')
+  await expect(authorBars.first().locator('i b')).toBeVisible()
+  await expect(authorPager).toContainText('1 / 6')
   await expect(authorPager.getByRole('button', { name: '上一页' })).toBeDisabled()
-  for (let n = 1; n < 10; n++) await authorPager.getByRole('button', { name: '下一页' }).click()
-  await expect(authorPager).toContainText('10 / 10')
-  await expect(authorBars).toHaveCount(6)
+  for (let n = 1; n < 6; n++) await authorPager.getByRole('button', { name: '下一页' }).click()
+  await expect(authorPager).toContainText('6 / 6')
+  await expect(authorBars).toHaveCount(10)
   await expect(authorBars.last()).toHaveAccessibleName('查看 作者 60 · 1 条喜欢')
   await authorPager.getByRole('button', { name: '下一页' }).click()
-  await expect(authorPager).toContainText('1 / 10')
+  await expect(authorPager).toContainText('1 / 6')
   await expect(authorBars.first()).toHaveAccessibleName('查看 作者 01 · 1 条喜欢')
-  for (let n = 1; n < 10; n++) await authorPager.getByRole('button', { name: '下一页' }).click()
+  for (let n = 1; n < 6; n++) await authorPager.getByRole('button', { name: '下一页' }).click()
   await authorBars.last().click()
   await expect(page.locator('.list-caption')).toContainText('1 条内容')
   await expect(page.locator('.work-card')).toContainText('测试作品 60')
 
   await dashboard.click()
   const activity = page.getByRole('region', { name: '作品年份分布' })
-  const activityPager = activity.getByRole('group', { name: '收录足迹分页' })
-  const nextYearPage = activityPager.getByRole('button', { name: '下一页' })
+  const tabs = activity.getByRole('group', { name: '收录足迹视图' })
+  await expect(tabs.getByRole('button')).toHaveText(['按年', '按月'])
+  await expect(tabs.getByRole('button', { name: '按年' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(activity.locator('.chart-column i').first()).toHaveCSS('animation-name', 'grow-column')
+  await expect(authors.locator('.leader b').first()).toHaveCSS('animation-name', 'grow-amount')
+  await expect(activity.getByRole('button', { name: '热力图' })).toHaveCount(0)
+  const switchToMonths = activity.getByRole('button', { name: '按月', exact: true })
+  const previousYear = activity.getByRole('button', { name: '上一年', exact: true })
   const monthBars = activity.getByRole('button', { name: /^查看 \d+ 月/ })
   const yearBar = activity.getByRole('button', { name: `查看 ${year} 年 · 60 条喜欢` })
   await expect(yearBar).toBeVisible()
   await expect(yearBar.locator('.chart-label')).toHaveCSS('font-size', '11px')
   await expect(yearBar.locator('strong')).toHaveCSS('font-size', '12px')
-  await expect(activityPager).toContainText('1 / 4')
-  await nextYearPage.click()
-  await expect(activity).toContainText(`喜欢 · ${year} 年`)
+  await switchToMonths.click()
+  await expect(switchToMonths).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(() => tabs.evaluate((el) => getComputedStyle(el, '::before').transform)).not.toBe('none')
+  await expect(activity.getByRole('group', { name: '月份分布年份' })).toContainText(`${year} 年`)
   await expect(monthBars).toHaveCount(month)
   await expect(monthBars.first()).toHaveAccessibleName('查看 1 月 · 60 条喜欢')
-  await nextYearPage.click()
-  await expect(activity).toContainText(`喜欢 · ${year - 1} 年`)
+  await previousYear.click()
+  await expect(activity.getByRole('group', { name: '月份分布年份' })).toContainText(`${year - 1} 年`)
   await expect(monthBars).toHaveCount(12)
-  await nextYearPage.click()
-  await expect(activity).toContainText(`喜欢 · ${year - 2} 年`)
-  await nextYearPage.click()
-  await expect(activityPager).toContainText('1 / 4')
-  await expect(yearBar).toBeVisible()
-  await nextYearPage.click()
-  await nextYearPage.click()
+  await previousYear.click()
+  await expect(activity.getByRole('group', { name: '月份分布年份' })).toContainText(`${year - 2} 年`)
+  await expect(previousYear).toBeDisabled()
+  await activity.getByRole('button', { name: '下一年' }).click()
   await activity.scrollIntoViewIfNeeded()
   await screenshot(info.outputPath('dashboard-monthly-pagination.png'))
   await activity.getByRole('button', { name: '查看 2 月 · 1 条喜欢' }).click()
@@ -3906,6 +4455,11 @@ test('pages dashboard authors and activity months and opens the selected likes',
 test('pages likes, favorites and folders in sets of 100 and scrolls their controls with the cards', async ({}, info) => {
   test.setTimeout(testTimeout(90000))
   await prepareScrollableLibrary()
+  const firstRow = page.locator('.grid-row').first()
+  if (await page.evaluate(() => innerWidth >= 1220)) {
+    await expect(firstRow.locator('.work-card')).toHaveCount(5)
+  }
+  await screenshot(info.outputPath('five-cards.png'))
   const queries = (source: string, folderId: string | null = null) =>
     app.evaluate(
       (_electron, { source, folderId }) =>
@@ -3921,6 +4475,23 @@ test('pages likes, favorites and folders in sets of 100 and scrolls their contro
       { source, folderId }
     )
   const pager = page.getByRole('form', { name: '内容分页' })
+  await expect(pager.getByRole('spinbutton')).toHaveCSS('height', '24px')
+  await expect(page.locator('.range-play-actions .primary')).toHaveCSS('min-height', '40px')
+  await expect(page.locator('.result-total + .export-list')).toBeVisible()
+  const types = page.locator('.segmented')
+  await expect(types.getByRole('button')).toHaveText(['全部', '视频', '图集'])
+  await expect
+    .poll(() => types.evaluate((el) => getComputedStyle(el, '::before').transitionProperty))
+    .toBe('transform')
+  const field = page.locator('.search-field')
+  await expect(field.locator('kbd')).toHaveCount(0)
+  const before = await field.evaluate((node) => node.clientWidth)
+  await page.keyboard.press('Control+k')
+  await expect(field.getByRole('searchbox')).toBeFocused()
+  await expect.poll(() => field.evaluate((node) => node.clientWidth)).toBeGreaterThan(before)
+  await page.locator('.result-total').click()
+  await expect(field.getByRole('searchbox')).not.toBeFocused()
+  await expect.poll(() => field.evaluate((node) => node.clientWidth)).toBe(before)
   for (const source of ['likes', 'favorites']) {
     if (source === 'favorites') await page.getByRole('button', { name: '收藏', exact: true }).click()
     await expect(page.locator('.list-caption')).toContainText('145 条内容')
@@ -3930,15 +4501,14 @@ test('pages likes, favorites and folders in sets of 100 and scrolls their contro
       await page.locator('.work-select').first().check()
       await expect(page.locator('.batch-bar')).toContainText('已选 1 条')
     }
-    const toolbarGap = () =>
-      page.locator('.library-list-toolbar').evaluate((element) => {
-        const gap = getComputedStyle(element, '::after')
-        return { height: gap.height, borderTopStyle: gap.borderTopStyle }
-      })
-    expect(await toolbarGap()).toEqual({ height: '8px', borderTopStyle: 'solid' })
+    const checkToolbar = async () => {
+      await expect(page.locator('.library-list-toolbar')).toHaveCSS('position', 'sticky')
+      await expect(page.locator('.list-caption .date-filters')).toBeInViewport()
+    }
+    await checkToolbar()
     const oldTop = (await page.locator('.page-header').boundingBox())!.y
     await scrollLibraryToEnd()
-    expect(await toolbarGap()).toEqual({ height: '8px', borderTopStyle: 'solid' })
+    await checkToolbar()
     await expect
       .poll(async () => (await page.locator('.page-header').boundingBox())!.y)
       .toBeLessThan(oldTop - 150)
@@ -3954,7 +4524,17 @@ test('pages likes, favorites and folders in sets of 100 and scrolls their contro
       .toMatchObject({ offset: 100, limit: 100, ids: expect.any(Array) })
     await expect(pager.getByRole('button', { name: '下一页' })).toBeDisabled()
     expect((await queries(source)).at(-1)!.ids).toHaveLength(45)
-    await expect.poll(() => page.locator('.library-scroll').evaluate((node) => node.scrollTop)).toBe(0)
+    await expect
+      .poll(() =>
+        page
+          .locator('.list-caption')
+          .evaluate((el) =>
+            Math.abs(
+              el.getBoundingClientRect().top - el.closest('.library-scroll')!.getBoundingClientRect().top
+            )
+          )
+      )
+      .toBeLessThan(2)
     expect(await page.locator('.work-card').count()).toBeLessThan(45)
     if (source === 'likes') {
       await expect(page.locator('.batch-bar')).toContainText('已选 1 条')
@@ -3962,6 +4542,9 @@ test('pages likes, favorites and folders in sets of 100 and scrolls their contro
     }
     const pageInput = pager.getByRole('spinbutton', { name: '页码' })
     await expect(pager.getByRole('button', { name: '跳转' })).toHaveCount(0)
+    await pageInput.focus()
+    await expect(pageInput).toHaveCSS('box-shadow', 'none')
+    await expect(pageInput).toHaveCSS('border-color', 'rgb(171, 171, 171)')
     await pageInput.fill('0')
     await expect(pageInput).toHaveValue('1')
     expect((await queries(source)).at(-1)?.offset).toBe(100)
@@ -4131,7 +4714,7 @@ test('refreshes a deep continuous viewport in a 50k library with bounded reads a
     ;(globalThis as any).__libraryQueries = []
   })
   const start = performance.now()
-  expect((await invoke('collectPage', { accountId, continue: false })).ok).toBe(true)
+  expect((await collectFixture(accountId)).ok).toBe(true)
   await expect(page.locator('.list-caption')).toContainText('50160 条内容')
   const offsets = await app.evaluate(() => (globalThis as any).__libraryQueries.map((row: any) => row.offset))
   expect(offsets).toHaveLength(3)
@@ -4254,6 +4837,7 @@ for (const [label, gallery, source] of [
     await page.waitForTimeout(1200)
     expect(await app.evaluate(() => (globalThis as any).__mylikeTestCalls.length)).toBe(0)
 
+    const revision = (await invoke('snapshot')).data.libraryRevision
     const before = (await invoke('query', { accountId, source })).data.items.find(
       (item: any) => item.id === currentId
     )
@@ -4267,7 +4851,9 @@ for (const [label, gallery, source] of [
       .toBe(fresh)
     const saved = (await invoke('query', { accountId, source })).data
     expect(saved.total).toBe(45)
+    expect((await invoke('snapshot')).data.libraryRevision).toBe(revision)
     expect(saved.items.find((item: any) => item.id === currentId)).toEqual({ ...before, coverUrl: fresh })
+    await expect(page.locator('.work-card .cover img')).toHaveCount(0)
     await page.getByRole('button', { name: '返回内容库', exact: true }).click()
     const cover = page.locator(`[data-work-id="${currentId}"] .cover img`)
     await expect(cover).toHaveAttribute('src', fresh)
@@ -4285,14 +4871,14 @@ for (const [label, gallery, source] of [
   })
 }
 
-test('manages local folders and adds or removes a work from playback without changing likes', async () => {
+test('manages local folders and adds or removes a work from playback without changing likes', async ({}, info) => {
   test.setTimeout(testTimeout(120000))
   const { accountId, ids } = await prepareQueue(3)
   await expect(page.locator('.sidebar nav .nav-item').nth(0)).toHaveText('仪表盘')
   await expect(page.locator('.sidebar nav .nav-item').nth(1)).toHaveText('本地库')
   await page.getByRole('button', { name: '本地库', exact: true }).click()
-  const folderTabs = page.getByRole('group', { name: '本地文件夹' })
-  await expect(folderTabs.getByRole('button')).toHaveCount(0)
+  const folderSelect = page.getByRole('combobox', { name: '本地文件夹' })
+  await expect(folderSelect).toHaveCount(0)
   await expect(page.getByText('还没有本地文件夹', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '喜欢', exact: true }).click()
   await page.locator('.work-card').first().click()
@@ -4310,10 +4896,12 @@ test('manages local folders and adds or removes a work from playback without cha
   await expect(filled.locator('svg')).toHaveAttribute('fill', 'none')
   await expect(filled).toHaveCSS('color', 'rgb(255, 78, 89)')
 
-  const remove = picker.getByRole('button', { name: '从本地库移除', exact: true })
-  const confirmation = page.getByRole('dialog', { name: '从本地库移除', exact: true })
+  const remove = picker.getByRole('button', { name: '移出所选夹', exact: true })
+  const confirmation = page.getByRole('dialog', { name: '移出所选文件夹', exact: true })
   const skip = confirmation.getByRole('checkbox', { name: '下次不再提示', exact: true })
   await filled.click()
+  await expect(remove).toBeDisabled()
+  await picker.getByRole('checkbox', { name: '回看清单' }).check()
   await remove.click()
   await skip.check()
   await confirmation.getByRole('button', { name: '取消', exact: true }).click()
@@ -4332,7 +4920,8 @@ test('manages local folders and adds or removes a work from playback without cha
   await expect(filled).toBeVisible()
   await page.getByRole('button', { name: '返回内容库', exact: true }).click()
   await page.getByRole('button', { name: '本地库', exact: true }).click()
-  await expect(folderTabs.getByRole('button', { name: '回看清单' })).toHaveAttribute('aria-pressed', 'true')
+  await expect(folderSelect).toContainText('回看清单')
+  await screenshot(info.outputPath('local-library.png'))
   await expect(page.locator('.list-caption')).toContainText('1 条内容')
   await page.locator('.work-card').first().click()
   await readyVideo()
@@ -4343,6 +4932,7 @@ test('manages local folders and adds or removes a work from playback without cha
     page.locator('.playback-controls .like-control, .playback-controls .favorite-control')
   ).toHaveCount(0)
   await filled.click()
+  await picker.getByRole('checkbox', { name: '回看清单' }).check()
   await remove.click()
   await expect(outline).toBeVisible()
   await expect(confirmation).toHaveCount(0)
@@ -4360,13 +4950,12 @@ test('manages local folders and adds or removes a work from playback without cha
   await manager.getByRole('button', { name: '删除 运动' }).click()
   await manager.getByRole('button', { name: '确认删除文件夹' }).click()
   await manager.getByRole('button', { name: '关闭文件夹管理' }).click()
-  await expect(folderTabs.getByRole('button', { name: '运动' })).toHaveCount(0)
-  await folderTabs.getByRole('button', { name: '稍后看' }).click()
+  await folderSelect.click()
+  await expect(page.getByRole('option', { name: /运动/ })).toHaveCount(0)
+  await expect(page.getByRole('option')).toHaveCount(1)
+  await page.getByRole('option', { name: '稍后看 · 0' }).click()
   await expect(page.locator('.list-caption')).toContainText('0 条内容')
-  await expect(folderTabs.getByRole('button', { name: '稍后看', exact: true })).toHaveAccessibleDescription(
-    '0 条作品'
-  )
-  await expect(folderTabs.getByRole('button')).toHaveCount(1)
+  await expect(folderSelect).toHaveText('稍后看 · 0')
   expect((await invoke('query', { accountId, source: 'local' })).data.total).toBe(0)
   expect((await invoke('query', { accountId, source: 'likes' })).data.total).toBe(3)
 })
@@ -4382,15 +4971,18 @@ test('copies and moves selected local works and refreshes folder counts', async 
     expect((await invoke('localAdd', { accountId, workIds, folderIds: [], newFolder })).ok).toBe(true)
   }
   await page.getByRole('button', { name: '本地库', exact: true }).click()
-  const tabs = page.getByRole('group', { name: '本地文件夹', exact: true })
-  const source = tabs.getByRole('button', { name: '来源夹', exact: true })
-  const destination = tabs.getByRole('button', { name: '目标夹', exact: true })
-  await source.click()
-  await expect(source).toHaveAccessibleDescription('2 条作品')
-  await expect(destination).toHaveAccessibleDescription('1 条作品')
+  const folders = page.getByRole('combobox', { name: '本地文件夹' })
+  await chooseOption('本地文件夹', '来源夹 · 2')
+  const verifyFolderCounts = async (source: number, destination: number) => {
+    await expect(folders).toHaveText('来源夹 · ' + source)
+    await folders.click()
+    await expect(page.getByRole('option', { name: '目标夹 · ' + destination })).toBeVisible()
+    await page.keyboard.press('Escape')
+  }
+  await verifyFolderCounts(2, 1)
   const selectAll = async () => {
     await page.getByRole('button', { name: '批量选择', exact: true }).click()
-    await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+    await page.getByRole('button', { name: '全选', exact: true }).click()
     await expect(page.getByText('已选 2 条', { exact: true })).toBeVisible()
   }
   const transfer = async (action: '复制' | '移动') => {
@@ -4406,16 +4998,14 @@ test('copies and moves selected local works and refreshes folder counts', async 
 
   await transfer('复制')
   await expect(page.getByText('已复制 1 条作品。1 条原已在目标文件夹。', { exact: true })).toBeVisible()
-  await expect(source).toHaveAccessibleDescription('2 条作品')
-  await expect(destination).toHaveAccessibleDescription('2 条作品')
+  await verifyFolderCounts(2, 2)
 
   await transfer('移动')
-  await expect(source).toHaveAccessibleDescription('0 条作品')
-  await expect(destination).toHaveAccessibleDescription('2 条作品')
+  await verifyFolderCounts(0, 2)
   await expect(page.locator('.list-caption')).toContainText('0 条内容')
-  await tabs.getByRole('button', { name: '另一个夹', exact: true }).click()
+  await chooseOption('本地文件夹', '另一个夹 · 1')
   await expect(page.locator('.list-caption')).toContainText('1 条内容')
-  await destination.click()
+  await chooseOption('本地文件夹', '目标夹 · 2')
   await expect(page.locator('.list-caption')).toContainText('2 条内容')
 })
 
@@ -4472,7 +5062,7 @@ test('inverts the full filtered selection across pages in likes and a favorite f
     if (source === '收藏') await screenshot(info.outputPath('inverse-selection.png'))
     await page.getByRole('button', { name: '反选', exact: true }).click()
     await expect(page.getByLabel('批量操作')).toContainText('已选 ' + (total - 1) + ' 条')
-    await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+    await page.getByRole('button', { name: '全选', exact: true }).click()
     await expect(page.getByLabel('批量操作')).toContainText('已选 ' + total + ' 条')
     await page.getByRole('button', { name: '反选', exact: true }).click()
     await expect(page.getByLabel('批量操作')).toContainText('已选 0 条')
@@ -4504,6 +5094,42 @@ test('keeps the page controls after a page error and retries the requested page'
   await expect.poll(attempts).toBe(2)
 })
 
+test('keeps the previous grid inert until the new filter is ready', async () => {
+  await prepareScrollableLibrary(true)
+  const grid = page.locator('.library-grid-area')
+  const first = grid.locator('.work-item').first()
+  await page.locator('.library-scroll').evaluate((n) => {
+    n.scrollTop = 450
+  })
+  await expect(first).toBeVisible()
+  const previous = await first.getAttribute('data-work-id')
+  await app.evaluate(() => {
+    ;(globalThis as any).__holdFilter = true
+  })
+  await page.getByRole('button', { name: '图集', exact: true }).click()
+  await expect.poll(() => app.evaluate(() => typeof (globalThis as any).__releaseFilter)).toBe('function')
+  await expect(grid).toHaveAttribute('inert', '')
+  await expect(first).toHaveAttribute('data-work-id', previous!)
+  await expect(page.locator('.library-pagination')).toBeVisible()
+  await app.evaluate(() => {
+    const g = globalThis as any
+    g.__holdFilter = false
+    g.__releaseFilter()
+  })
+  await expect(grid).not.toHaveAttribute('inert', '')
+  await expect
+    .poll(() =>
+      page
+        .locator('.library-scroll')
+        .evaluate((n) =>
+          Math.abs(
+            n.getBoundingClientRect().top - n.querySelector('.list-caption')!.getBoundingClientRect().top
+          )
+        )
+    )
+    .toBeLessThan(2)
+  await expect(page.locator('.list-caption')).toContainText('72 条内容')
+})
 test('discards a delayed page after changing filters or account', async () => {
   await prepareScrollableLibrary(true)
   const holdPage = async () => {
@@ -4523,12 +5149,14 @@ test('discards a delayed page after changing filters or account', async () => {
       g.__releaseLibraryPage = null
     })
   await holdPage()
+  await expect(page.locator('.library-grid-area')).toHaveAttribute('inert', '')
+  await expect(page.locator('.work-card').first()).toBeVisible()
   await page.getByRole('button', { name: '图集', exact: true }).click()
   await expect(page.locator('.list-caption')).toContainText('72 条内容')
   await release()
   await expect(page.locator('.work-card').getByRole('img', { name: '视频', exact: true })).toHaveCount(0)
   await expect(page.getByRole('spinbutton', { name: '页码' })).toHaveValue('1')
-  await page.getByRole('button', { name: '全部内容', exact: true }).click()
+  await page.getByRole('button', { name: '全部', exact: true }).click()
   await expect(page.locator('.list-caption')).toContainText('145 条内容')
   await holdPage()
   await invoke('createAccount', { name: '空白账号' })
@@ -4870,7 +5498,7 @@ test('rejects failed login documents, reopens them with a real navigation and su
     )
   ).toBe(2)
 
-  await invoke('releaseEngine')
+  await invoke('switchAccount', { accountId })
   await app.evaluate(() => {
     ;(globalThis as any).__mylikeNavigationFailure = 'http'
   })
@@ -5014,7 +5642,7 @@ test('keeps collected work playable during a slow same-filter background refresh
       return handler(event, command, input)
     })
   }, CHANNEL)
-  await invoke('collectPage', { accountId, continue: false })
+  await collectFixture(accountId)
   try {
     await expect
       .poll(() => app.evaluate(() => typeof (globalThis as any).__releaseLibraryRefresh))
@@ -5036,7 +5664,7 @@ test('waits for page SDK initialization before sending hidden collection request
   await app.evaluate(() => {
     ;(globalThis as any).__mylikeSlowPageSdk = true
   })
-  const collecting = invoke('collectPage', { accountId, continue: false })
+  const collecting = collectFixture(accountId)
   try {
     await expect.poll(() => app.evaluate(() => typeof (globalThis as any).__releasePageSdk)).toBe('function')
     await page.waitForTimeout(1500)
@@ -5162,8 +5790,10 @@ test('persists only exceptions and confirmed ends per account with a prominent v
   expect(await verify.evaluate((node) => getComputedStyle(node).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)')
   expect(collectionBackground).toBeTruthy()
   const rect = await verify.boundingBox()
-  expect(rect!.height).toBeGreaterThanOrEqual(44)
-  expect(rect!.width).toBeGreaterThanOrEqual(144)
+  expect(rect!.height).toBeGreaterThanOrEqual(38)
+  expect(rect!.width).toBeGreaterThanOrEqual(96)
+  await expect(verify).toHaveCSS('background-image', 'none')
+  await expect(verify).toHaveClass(/primary/)
   await expect(page.getByRole('button', { name: '从头遍历', exact: true })).toHaveCount(0)
   expect((await invoke('collectionStart', { accountId, mode: 'full' })).error.code).toBe('INVALID_INPUT')
   await invoke('collectionStart', { accountId, mode: 'update' })
@@ -5196,6 +5826,124 @@ test('persists only exceptions and confirmed ends per account with a prominent v
   const other = (await invoke('createAccount', { name: '独立运行记录' })).data
   expect((await invoke('runtimeEvents', { accountId: other.id })).data).toEqual([])
   expect((await invoke('runtimeEvents', { accountId })).error.code).toBe('ACCOUNT_CHANGED')
+})
+
+test('stops likes after five further empty pages and retains the original checkpoint', async () => {
+  test.setTimeout(testTimeout(105000))
+  const accountId = await addAccount()
+  await installPlatform(accountId)
+  const route = [
+    '1750000000000',
+    '1749999978172',
+    '1749999901234',
+    '1749999863523',
+    '1749999805432',
+    '1749999799321'
+  ]
+  await app.evaluate((_, path) => {
+    const pages: Record<string, unknown> = {
+      '0': { aweme_list: [{ aweme_id: '7100011' }], has_more: 1, max_cursor: path[0] }
+    }
+    path.forEach((cursor, index) => {
+      pages[cursor] = {
+        status_code: 0,
+        aweme_list: index % 2 ? null : [],
+        has_more: 1,
+        max_cursor: path[index + 1] ?? '1749999671111'
+      }
+    })
+    ;(globalThis as any).__mylikeLikedPages = pages
+  }, route)
+  await invoke('collectionStart', { accountId, mode: 'update' })
+  const task = async () => (await invoke('snapshot')).data.collection
+  await expect.poll(task, { timeout: 80000 }).toMatchObject({
+    status: 'paused',
+    pages: 1,
+    added: 1,
+    cursor: route[0],
+    errorCode: 'NO_AVAILABLE_ITEMS'
+  })
+  const paused = await task()
+  await invoke('checkHealth', { accountId })
+  expect(await task()).toEqual(paused)
+  const reads = await app.evaluate(() =>
+    ((globalThis as any).__mylikeTestCalls as string[])
+      .filter((url) => url.includes('/aweme/favorite/'))
+      .map((url) => new URL(url).searchParams.get('max_cursor'))
+  )
+  expect(reads).toEqual(['0', ...route.flatMap((v, i) => (i % 2 ? [v, v, v] : [v, v])), '0'])
+})
+
+test('keeps health checks read-only and resumes likes only from the collection button', async () => {
+  test.setTimeout(100000)
+  const accountId = await addAccount()
+  await installPlatform(accountId)
+  await app.evaluate(() => {
+    ;(globalThis as any).__mylikeLikedPages = {
+      '0': { aweme_list: [{ aweme_id: '7100001' }], has_more: 1, max_cursor: '100' },
+      '100': { aweme_list: [{ aweme_id: '7100002' }], has_more: 1, max_cursor: '100' }
+    }
+  })
+  await invoke('collectionStart', { accountId, mode: 'update' })
+  const task = async () => (await invoke('snapshot')).data.collection
+  await expect
+    .poll(task, { timeout: 15000 })
+    .toMatchObject({ status: 'paused', cursor: '100', pages: 1, errorCode: 'CURSOR_STALLED' })
+  const paused = await task()
+  await app.evaluate(() => {
+    const pages = (globalThis as any).__mylikeLikedPages
+    for (let i = 100; i >= 50; i -= 10)
+      pages[i] = { status_code: 0, aweme_list: i >= 90 ? null : [], has_more: 1, max_cursor: String(i - 10) }
+  })
+  await invoke('checkHealth', { accountId })
+  expect(await task()).toEqual(paused)
+  await app.evaluate(() => {
+    const pages = (globalThis as any).__mylikeLikedPages
+    pages[50] = { aweme_list: [{ aweme_id: '7100003' }], has_more: 1, max_cursor: '40' }
+    pages[40] = { aweme_list: [{ aweme_id: '7100004' }], has_more: 0, max_cursor: '0' }
+  })
+  await invoke('checkHealth', { accountId })
+  expect(await task()).toEqual(paused)
+  await page.getByRole('button', { name: '任务', exact: true }).click()
+  const card = page.getByRole('region', { name: '自动采集任务', exact: true })
+  await expect(card).toContainText('稍后点击「向下采集」继续')
+  await card.getByRole('button', { name: '向下采集', exact: true }).click()
+  await expect
+    .poll(task, { timeout: 68000 })
+    .toMatchObject({ id: paused.id, status: 'completed', pages: 3, added: 3, errorCode: null })
+  const requests = await app.evaluate(() =>
+    ((globalThis as any).__mylikeTestCalls as string[])
+      .filter((url) => url.includes('/aweme/favorite/'))
+      .map((url) => new URL(url).searchParams.get('count'))
+  )
+  expect(requests).toHaveLength(19)
+  expect(new Set(requests)).toEqual(new Set(['20']))
+})
+
+test('records only raw page sizes in the diagnostic build', async () => {
+  const accountId = await addAccount()
+  await installPlatform(accountId)
+  await app.evaluate(() => {
+    const items = (offset: number, length: number) =>
+      Array.from({ length }, (_, i) => ({ aweme_id: String(7000000 + offset + i) }))
+    ;(globalThis as any).__mylikeLikedPages = {
+      '0': { aweme_list: items(0, 18), has_more: 1, max_cursor: '100' },
+      '100': { aweme_list: items(18, 16), has_more: 1, max_cursor: '80' },
+      '80': { aweme_list: [], has_more: 1, max_cursor: '60' },
+      '60': { aweme_list: items(34, 1), has_more: 0, max_cursor: '0' }
+    }
+  })
+  await invoke('collectionStart', { accountId, mode: 'update' })
+  await expect
+    .poll(async () => (await invoke('snapshot')).data.collection?.status, { timeout: 20000 })
+    .toBe('completed')
+  expect((await invoke('query', { accountId })).data.total).toBe(35)
+  const dir = join(await app.evaluate(({ app }) => app.getPath('userData')), '采集页统计')
+  if (process.env.MYLIKE_EXPECT_PAGE_COUNTS === '1') {
+    const files = readdirSync(dir)
+    expect(files).toHaveLength(1)
+    expect(readFileSync(join(dir, files[0]!), 'utf8')).toBe('18\n16\n0\n1\n1\n')
+  } else expect(existsSync(dir)).toBe(false)
 })
 
 test('does not commit a temporary empty terminal response when rechecking returns more available works', async () => {
@@ -5525,17 +6273,15 @@ test('guides a verified empty account to collection and keeps a breathing task i
   })
 })
 
-test('rechecks an empty liked-page cursor instead of skipping it and confirms the final marker', async () => {
+test('confirms an empty liked page before advancing and confirms the final marker', async () => {
   const accountId = await addAccount()
   await installPlatform(accountId)
   await app.evaluate((_electron, workId) => {
     ;(globalThis as any).__mylikeLikedPages = {
-      '0': { aweme_list: [{ aweme_id: workId }], has_more: 1, max_cursor: '10' },
-      '10': [
-        { aweme_list: [], has_more: 1, max_cursor: '20' },
-        { aweme_list: [{ aweme_id: String(BigInt(workId) + 1n) }], has_more: 1, max_cursor: '30' }
-      ],
-      '30': { aweme_list: [], has_more: 0, max_cursor: '0' }
+      '0': { aweme_list: [{ aweme_id: workId }], has_more: 1, max_cursor: '40' },
+      '40': { aweme_list: [], has_more: 1, max_cursor: '20' },
+      '20': { aweme_list: [{ aweme_id: String(BigInt(workId) + 1n) }], has_more: 1, max_cursor: '15' },
+      '15': { aweme_list: [], has_more: 0, max_cursor: '0' }
     }
   }, workId)
   await invoke('collectionStart', { accountId, mode: 'update' })
@@ -5549,7 +6295,7 @@ test('rechecks an empty liked-page cursor instead of skipping it and confirms th
         .filter((url) => url.includes('/aweme/favorite/'))
         .map((url) => new URL(url).searchParams.get('max_cursor'))
     )
-  ).toEqual(['0', '10', '10', '30', '30'])
+  ).toEqual(['0', '40', '40', '20', '15', '15'])
 })
 
 test('recovers works behind stable empty liked pages and restarts from the original anchor when paused during a probe', async () => {
@@ -5567,9 +6313,9 @@ test('recovers works behind stable empty liked pages and restarts from the origi
         })
         ;(globalThis as any).__mylikeHoldLikesAt = hold ? '30' : null
         ;(globalThis as any).__mylikeLikedPages = {
-          '0': { aweme_list: [{ aweme_id: workId }], has_more: 1, max_cursor: '10' },
-          '10': { aweme_list: [], has_more: 1, max_cursor: '20' },
-          '20': { aweme_list: [], has_more: 1, max_cursor: '30' },
+          '0': { aweme_list: [{ aweme_id: workId }], has_more: 1, max_cursor: '40' },
+          '40': { aweme_list: [], has_more: 1, max_cursor: '35' },
+          '35': { aweme_list: [], has_more: 1, max_cursor: '30' },
           '30': { aweme_list: [{ aweme_id: String(BigInt(workId) + 1n) }], has_more: 0, max_cursor: '0' }
         }
       },
@@ -5588,7 +6334,7 @@ test('recovers works behind stable empty liked pages and restarts from the origi
       { timeout: 25000 }
     )
     .toBe(true)
-  expect((await invoke('snapshot')).data.collection).toMatchObject({ cursor: '10', pages: 1, added: 1 })
+  expect((await invoke('snapshot')).data.collection).toMatchObject({ cursor: '40', pages: 1, added: 1 })
   await invoke('collectionControl', { accountId, taskId: task.id, action: 'pause' })
   await app.evaluate(() => {
     ;(globalThis as any).__mylikeReleaseLikes?.()
@@ -5617,7 +6363,7 @@ test('recovers works behind stable empty liked pages and restarts from the origi
         sdk: new URL(url).searchParams.get('_fixture_sdk')
       }))
   )
-  expect(requests.map((request) => request.cursor)).toEqual(['10', '10', '20', '20', '30', '30'])
+  expect(requests.map((request) => request.cursor)).toEqual(['40', '40', '35', '35', '30', '30'])
   expect(
     requests.every((request) => request.token === 'fixture-page-token' && request.sdk === 'page-main-world')
   ).toBe(true)
@@ -5636,11 +6382,11 @@ for (const mode of ['advancing', 'stagnant']) {
         const pages: Record<string, unknown> = {
           '0': { aweme_list: [{ aweme_id: workId }], has_more: 1, max_cursor: '10' }
         }
-        for (let i = 10; i <= 15; i++)
+        for (let i = 10; i >= 5; i--)
           pages[String(i)] = {
             aweme_list: [],
             has_more: 1,
-            max_cursor: mode === 'advancing' ? String(i + 1) : '0'
+            max_cursor: mode === 'advancing' ? String(i - 1) : '0'
           }
         ;(globalThis as any).__mylikeLikedPages = pages
       },
@@ -5665,7 +6411,7 @@ for (const mode of ['advancing', 'stagnant']) {
     )
     expect(cursors).toEqual(
       mode === 'advancing'
-        ? ['0', ...['10', '11', '12', '13', '14', '15'].flatMap((cursor) => [cursor, cursor])]
+        ? ['0', ...['10', '9', '8', '7', '6', '5'].flatMap((v) => [v, v])]
         : ['0', '10', '10', '10']
     )
     await page.getByRole('button', { name: '任务', exact: true }).click()
@@ -5809,7 +6555,7 @@ test('auto-verifies first login, ignores hidden templates and captions, and keep
 })
 
 for (const shape of ['html', 'json']) {
-  test(`recognizes a ${shape} verification response and waits for the original likes API without committing probe pages or auto-resuming`, async () => {
+  test(`recognizes a ${shape} verification response and waits for the original likes API and resumes only in the same session`, async () => {
     const { accountId } = await prepareQueue(2)
     await app.evaluate((_electron, shape) => {
       ;(globalThis as any).__mylikeChallengeResponse = shape
@@ -5850,36 +6596,30 @@ for (const shape of ['html', 'json']) {
         ;(globalThis as any).__mylikeChallengeResponse = null
       })
     }
-    // Manual login checks do not create an authentication polling session.
-    // Wait for completed access evidence, never the already-null session alone.
+    if (shape === 'json') {
+      await expect
+        .poll(async () => (await invoke('snapshot')).data)
+        .toMatchObject({
+          authentication: null,
+          engine: { status: 'ready' },
+          accessChecks: expect.arrayContaining([expect.objectContaining({ accountId, operation: 'self' })]),
+          collection: {
+            id: task.id,
+            status: 'paused',
+            pages: 0,
+            cursor: '0',
+            errorCode: 'VERIFICATION_REQUIRED'
+          }
+        })
+      await card.getByRole('button', { name: '向下采集', exact: true }).click()
+    }
     await expect
-      .poll(async () => (await invoke('snapshot')).data)
+      .poll(async () => (await invoke('snapshot')).data, { timeout: 25000 })
       .toMatchObject({
         authentication: null,
         engine: { status: 'ready' },
-        accessChecks: expect.arrayContaining([expect.objectContaining({ accountId, operation: 'self' })]),
-        collection: {
-          id: task.id,
-          status: 'paused',
-          pages: 0,
-          cursor: '0',
-          errorCode: 'VERIFICATION_REQUIRED'
-        }
+        collection: { id: task.id, status: 'completed' }
       })
-    await expect(card.getByRole('button', { name: '向下采集', exact: true })).toBeVisible()
-    expect((await invoke('query', { accountId })).data.total).toBe(2)
-    const checks = (await invoke('snapshot')).data.accessChecks
-    expect(checks).toEqual(
-      expect.arrayContaining([expect.objectContaining({ accountId, operation: 'self' })])
-    )
-    if (shape === 'html')
-      expect(checks).toEqual(
-        expect.arrayContaining([expect.objectContaining({ accountId, operation: 'likes' })])
-      )
-    else expect(checks.some((item: any) => item.operation === 'likes')).toBe(false)
-    await expect(card.getByRole('button', { name: '向下采集', exact: true })).toBeEnabled()
-    await card.getByRole('button', { name: '向下采集', exact: true }).click()
-    await expect.poll(async () => (await invoke('snapshot')).data.collection?.status).toBe('completed')
     if (shape === 'html') {
       await app.evaluate(() => {
         ;(globalThis as any).__mylikeChallengeResponse = 'html'
@@ -5893,6 +6633,33 @@ for (const shape of ['html', 'json']) {
     }
   })
 }
+
+test('resumes the same likes task after clearing a visible slider without user action', async () => {
+  const { accountId } = await prepareQueue(2)
+  await app.evaluate(() => {
+    ;(globalThis as any).__mylikeHoldLikesAt = '0'
+  })
+  const task = (await invoke('collectionStart', { accountId, mode: 'update' })).data
+  await expect
+    .poll(() => app.evaluate(() => typeof (globalThis as any).__mylikeReleaseLikes))
+    .toBe('function')
+  await remoteChallenge(accountId, 'visible')
+  await expect
+    .poll(async () => (await invoke('snapshot')).data.collection)
+    .toMatchObject({ id: task.id, status: 'paused', errorCode: 'VERIFICATION_REQUIRED', pages: 0 })
+  await app.evaluate(() => {
+    ;(globalThis as any).__mylikeHoldLikesAt = null
+    ;(globalThis as any).__mylikeReleaseLikes()
+  })
+  await remoteChallenge(accountId, 'none')
+  await expect
+    .poll(async () => (await invoke('snapshot')).data, { timeout: 25000 })
+    .toMatchObject({
+      authentication: null,
+      engine: { status: 'ready' },
+      collection: { id: task.id, status: 'completed' }
+    })
+})
 
 test('detects an in-page slider during a pending SDK read and stops verification without reopening or auto-resuming', async () => {
   const { accountId } = await prepareQueue(2)
@@ -6003,7 +6770,7 @@ test('bounds empty-response recovery to three reads and one rebuild, preserving 
   })
 })
 
-test('checks the failed folders API instead of accepting healthy identity or favorites and leaves probe results uncommitted', async () => {
+test('checks the failed folders API instead of accepting healthy identity or favorites and automatically resumes that same task', async () => {
   const { accountId } = await prepareQueue(1)
   await app.evaluate(() => {
     ;(globalThis as any).__favoriteChallengeFolder = true
@@ -6033,20 +6800,7 @@ test('checks the failed folders API instead of accepting healthy identity or fav
     ;(globalThis as any).__favoriteChallengeFolder = false
   })
   await expect.poll(async () => (await invoke('snapshot')).data.authentication).toBeNull()
-  expect((await invoke('snapshot')).data.favorites).toMatchObject({
-    status: 'paused',
-    pages: before.pages,
-    cursor: before.cursor
-  })
-  expect((await invoke('favoriteFolders', { accountId })).data).toEqual([])
-  expect((await invoke('snapshot')).data.accessChecks).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ accountId, operation: 'self' }),
-      expect.objectContaining({ accountId, operation: 'folders' })
-    ])
-  )
-  await expect(card.getByRole('button', { name: '向下采集', exact: true })).toBeEnabled()
-  await card.getByRole('button', { name: '向下采集', exact: true }).click()
+  expect((await invoke('snapshot')).data.favorites.id).toBe(before.id)
   await expect
     .poll(async () => (await invoke('snapshot')).data.favorites.status, { timeout: 30000 })
     .toBe('completed')
@@ -6504,7 +7258,19 @@ test('shows remote hearts in favorites, confirms explicit likes and preserves co
   test.setTimeout(testTimeout(90000))
   const { accountId, ids } = await prepareCollectedQueue(1)
   const id = ids[0]!
-  await invoke('deleteLocal', { accountId, workIds: [id] })
+  await app.evaluate(
+    ({ app }, { accountId, id }) => {
+      const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
+      const { join } = process.getBuiltinModule('node:path') as typeof import('node:path')
+      const db = new DatabaseSync(join(app.getPath('userData'), 'mylike.sqlite'))
+      try {
+        db.prepare('DELETE FROM account_items WHERE accountId=? AND workId=?').run(accountId, id)
+      } finally {
+        db.close()
+      }
+    },
+    { accountId, id }
+  )
   await app.evaluate((_electron, id) => {
     ;(globalThis as any).__mylikeDiggState = { [id]: 1 }
   }, id)
@@ -6536,7 +7302,8 @@ test('shows remote hearts in favorites, confirms explicit likes and preserves co
   await expect(filled.locator('svg')).toHaveAttribute('fill', 'none')
   await expect(filled).toHaveCSS('color', 'rgb(255, 78, 89)')
   await filled.click()
-  await picker.getByRole('button', { name: '从本地库移除', exact: true }).click()
+  await picker.getByRole('checkbox', { name: '收藏回看' }).check()
+  await picker.getByRole('button', { name: '移出所选夹', exact: true }).click()
   await page.getByRole('button', { name: '确认移除', exact: true }).click()
   await expect(outline).toBeVisible()
   expect((await invoke('query', { accountId, source: 'favorites' })).data.total).toBe(1)
@@ -6592,7 +7359,7 @@ test('uncollects current favorite with star and shortcut in fullscreen, synchron
   await star.click()
   const confirm = page.getByRole('dialog', { name: '取消抖音收藏', exact: true })
   await expect(confirm).toContainText('所有收藏夹')
-  await expect(confirm.getByRole('checkbox', { name: '下次不再提示', exact: true })).toHaveCount(0)
+  await expect(confirm.getByRole('checkbox', { name: '下次不再提示', exact: true })).not.toBeChecked()
   await confirm.getByRole('button', { name: '取消', exact: true }).click()
   expect(await app.evaluate(() => (globalThis as any).__favoriteWrites)).toEqual([])
   await page.keyboard.press('s')
@@ -6628,7 +7395,7 @@ test('bulk uncollects the fixed favorites selection from a folder and persists r
   const { accountId } = await prepareCollectedQueue(3)
   await chooseOption('收藏夹筛选', '旅行 · 3')
   await page.getByRole('button', { name: '批量选择', exact: true }).click()
-  await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+  await page.getByRole('button', { name: '全选', exact: true }).click()
   await expect(page.getByLabel('批量操作')).toContainText('已选 3 条')
   await expect(page.getByRole('button', { name: '删除本地条目', exact: true })).toHaveCount(0)
   // A selected favorites queue must retain its source, rather than become a likes queue.
@@ -6640,6 +7407,7 @@ test('bulk uncollects the fixed favorites selection from a folder and persists r
   await page.getByRole('button', { name: '取消抖音收藏', exact: true }).click()
   const confirm = page.getByRole('dialog', { name: '取消抖音收藏', exact: true })
   await expect(confirm).toContainText('3 条作品')
+  await confirm.getByRole('checkbox', { name: '下次不再提示', exact: true }).check()
   await confirm.getByRole('button', { name: '确认取消抖音收藏', exact: true }).click()
   await expect(page.getByRole('region', { name: '取消收藏任务', exact: true })).toBeVisible()
   await expect
@@ -6658,6 +7426,12 @@ test('bulk uncollects the fixed favorites selection from a folder and persists r
   ).toBe(true)
   await terminateApp(app, profile)
   await launch()
+  expect((await invoke('snapshot')).data.playbackPreferences).toMatchObject({
+    confirmBatchUnfavorite: false,
+    confirmUnfavorite: true,
+    confirmBatchUnlike: true,
+    confirmBatchLocalRemoval: true
+  })
   expect((await invoke('snapshot')).data.unlike).toMatchObject({
     source: 'favorites',
     success: 3,
@@ -6673,7 +7447,7 @@ test('pauses bulk uncollect on an unknown response and verifies read-only before
     ;(globalThis as any).__favoriteWriteFailure = 'favoriteRemove'
   })
   await page.getByRole('button', { name: '批量选择', exact: true }).click()
-  await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+  await page.getByRole('button', { name: '全选', exact: true }).click()
   await page.getByRole('button', { name: '取消抖音收藏', exact: true }).click()
   await page.getByRole('button', { name: '确认取消抖音收藏', exact: true }).click()
   await expect
@@ -6710,7 +7484,8 @@ test('defers a malformed favorite folder, completes other folders and retries on
   await expect
     .poll(async () => (await invoke('snapshot')).data.favorites, { timeout: 70000 })
     .toMatchObject({ status: 'partial', foldersDone: 1, foldersDeferred: 1 })
-  await expect(page.getByRole('status').filter({ hasText: '部分完成' })).toBeVisible()
+  await expect(page.locator('.favorites-toolbar .favorites-progress')).toHaveCount(0)
+  await expect(page.getByText('未完成的收藏夹（1）', { exact: true })).toBeVisible()
   await page.getByText('未完成的收藏夹（1）', { exact: true }).click()
   await expect(page.locator('.favorite-sync-issues')).toContainText('旅行')
   await chooseOption('收藏夹筛选', '音乐 · 1')
@@ -6740,8 +7515,10 @@ test('reports invalid favorites response shape on readonly checks without advanc
     ;(globalThis as any).__favoriteMalformedList = true
   })
   const before = (await invoke('snapshot')).data
-  const result = await invoke('favoritesProbe', { accountId })
-  expect(result).toMatchObject({ ok: false, error: { code: 'UPSTREAM_CHANGED' } })
+  const result = await invoke('checkHealth', { accountId })
+  expect(result.data.entries).toContainEqual(
+    expect.objectContaining({ operation: 'favorites', code: 'UPSTREAM_CHANGED' })
+  )
   expect((await invoke('snapshot')).data.favorites).toEqual(before.favorites)
   expect((await invoke('query', { accountId, source: 'favorites' })).data.total).toBe(0)
   const events = (await invoke('runtimeEvents', { accountId })).data
@@ -6757,11 +7534,9 @@ test('reports invalid favorites response shape on readonly checks without advanc
   await app.evaluate(() => {
     ;(globalThis as any).__favoriteMalformedList = false
   })
-  expect((await invoke('favoritesProbe', { accountId })).data).toMatchObject({
-    stage: 'all',
-    count: 2,
-    hasMore: true
-  })
+  expect((await invoke('checkHealth', { accountId })).data.entries).toContainEqual(
+    expect.objectContaining({ operation: 'favorites', status: 'normal' })
+  )
   expect((await invoke('query', { accountId, source: 'favorites' })).data.total).toBe(0)
 })
 
@@ -6838,7 +7613,7 @@ test('skips an explicitly unavailable favorite during bulk uncollect and exposes
     ;(globalThis as any).__favoriteUnavailableDetail = id
   }, ids[0])
   await page.getByRole('button', { name: '批量选择', exact: true }).click()
-  await page.getByRole('button', { name: '选择全部筛选结果', exact: true }).click()
+  await page.getByRole('button', { name: '全选', exact: true }).click()
   await page.getByRole('button', { name: '取消抖音收藏', exact: true }).click()
   await page.getByRole('button', { name: '确认取消抖音收藏', exact: true }).click()
   await expect
@@ -6981,7 +7756,7 @@ test('distinguishes rate limits, schema changes and risk responses in task recov
     .toMatchObject({ status: 'paused', errorCode: 'RATE_LIMITED' })
   await page.getByRole('button', { name: '任务', exact: true }).click()
   const card = page.getByRole('region', { name: '收藏同步', exact: true })
-  await expect(taskMessage(card)).toContainText('暂时')
+  await expect(taskMessage(card)).toContainText('等一两天')
   await expect(taskButton(card, /^稍后重试/)).toBeDisabled()
   await expect(card.getByRole('button')).toHaveText(['更新顶部', '向下采集', '停止'])
   await expect(card.getByRole('button', { name: '更新顶部', exact: true })).toBeDisabled()
@@ -6996,8 +7771,8 @@ test('distinguishes rate limits, schema changes and risk responses in task recov
   await expect
     .poll(async () => (await invoke('snapshot')).data.favorites)
     .toMatchObject({ status: 'paused', errorCode: 'UPSTREAM_CHANGED' })
-  await expect(taskMessage(card)).toContainText('收藏：不明确')
-  await expect(taskMessage(card)).toContainText('收藏采集已保留进度。请点击“核验状态”')
+  await expect(taskMessage(card)).toContainText('收藏：异常')
+  await expect(taskMessage(card)).toContainText('当前版本暂时无法读取')
   await expect(page.getByRole('button', { name: '核验状态', exact: true })).toBeVisible()
   await app.evaluate(() => {
     ;(globalThis as any).__favoriteMalformedList = false
@@ -7051,8 +7826,7 @@ test('holds a restricted collection until its next-attempt time without resettin
     for (const [command, input] of [
       ['favoritesStart', { accountId }],
       ['favoritesStart', { accountId, mode: 'update' }],
-      ['favoritesControl', { accountId, taskId: task.id, action: 'resume' }],
-      ['favoritesProbe', { accountId }]
+      ['favoritesControl', { accountId, taskId: task.id, action: 'resume' }]
     ] as const) {
       expect(await invoke(command, input)).toMatchObject({
         ok: false,
@@ -7142,7 +7916,7 @@ test('keeps a folder wait scoped to that read while allowing new favorites to up
       ).length
   )
   expect(folderReads).toBe(1)
-  expect(await invoke('favoritesProbe', { accountId })).toMatchObject({
+  expect(await invoke('favoritesStart', { accountId })).toMatchObject({
     ok: false,
     error: { code: 'RATE_LIMITED', retryAt: wait.retryAt }
   })
@@ -7200,7 +7974,7 @@ test('keeps a folder wait scoped to that read while allowing new favorites to up
     .toMatchObject({ id: task.id, status: 'completed', foldersDone: 2, foldersTotal: 2 })
 })
 
-test('unified health checks are read-only, show real green status and keep exactly three collection actions', async ({}, info) => {
+test('unified health checks are read-only, show real green status and show only available collection actions', async ({}, info) => {
   const accountId = await addAccount()
   await installPlatform(accountId)
   await page.getByRole('button', { name: '任务', exact: true }).click()
@@ -7217,8 +7991,7 @@ test('unified health checks are read-only, show real green status and keep exact
   for (const name of ['自动采集任务', '收藏同步'])
     await expect(page.getByRole('region', { name, exact: true }).getByRole('button')).toHaveText([
       '更新顶部',
-      '向下采集',
-      '停止'
+      '向下采集'
     ])
   for (const name of ['喜欢：采集一页', '喜欢：继续下一页', '检查同步状态', '停止当前请求', '释放页面引擎'])
     await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
@@ -7243,7 +8016,7 @@ test('unified health checks are read-only, show real green status and keep exact
   await card.getByRole('button', { name: '向下采集', exact: true }).click()
   await expect.poll(async () => (await invoke('snapshot')).data.collection?.status).toBe('completed')
   expect((await invoke('query', { accountId })).data.total).toBeGreaterThan(0)
-  await expect(card.getByRole('button')).toHaveText(['更新顶部', '向下采集', '停止'])
+  await expect(card.getByRole('button')).toHaveText(['更新顶部', '向下采集'])
 })
 
 test('unified health counts three real failed rounds, resets on recovery and isolates accounts', async ({}, info) => {
@@ -7420,7 +8193,34 @@ test('keeps loaded works and selected year visible when year discovery is unavai
   await expect(page.locator('.list-caption')).toContainText('3 条内容')
 })
 
-test('verifies the blocked favorite cursor five times, then skips one proven gap and resumes', async () => {
+test('follows a null favorites page automatically with a valid cursor', async () => {
+  test.setTimeout(testTimeout(70000))
+  const accountId = await addAccount()
+  await installPlatform(accountId)
+  await app.evaluate(() => {
+    ;(globalThis as any).__favoriteCheckpointGap = 'skip'
+  })
+  expect((await invoke('favoritesStart', { accountId })).ok).toBe(true)
+  await expect
+    .poll(async () => (await invoke('snapshot')).data.favorites, { timeout: 50000 })
+    .toMatchObject({ status: 'partial', foldersDone: 2 })
+  expect((await invoke('query', { accountId, source: 'favorites' })).data.total).toBe(4)
+  const requests = await app.evaluate(() =>
+    ((globalThis as any).__favoriteRequests as { path: string; cursor: string }[])
+      .filter((entry) => entry.path.includes('/aweme/listcollection/'))
+      .map((entry) => entry.cursor)
+  )
+  expect(requests).toEqual([
+    '0',
+    '9007199254740993988',
+    '9007199254740993988',
+    '9007199254740993989',
+    '9007199254740993990',
+    '9007199254740993990'
+  ])
+})
+
+test('keeps paused favorites unchanged during health checks and retries from the original button', async () => {
   test.setTimeout(testTimeout(60000))
   const accountId = await addAccount()
   await installPlatform(accountId)
@@ -7435,39 +8235,24 @@ test('verifies the blocked favorite cursor five times, then skips one proven gap
   const cursor = '9007199254740993988'
   await expect
     .poll(async () => (await invoke('snapshot')).data.favorites)
-    .toMatchObject({ status: 'paused', cursor, errorCode: 'FAVORITE_EMPTY_PAGE' })
+    .toMatchObject({ status: 'paused', cursor, errorCode: 'EMPTY_PAGE' })
   const check = page.getByRole('button', { name: '核验状态', exact: true })
-  for (let failures = 1; failures <= 5; failures++) {
-    await check.click()
-    await expect
-      .poll(async () => {
-        const state = (await invoke('snapshot')).data
-        return {
-          checking: state.health.checking,
-          task: state.favorites,
-          entry: state.health.entries.find((e: any) => e.operation === 'favorites')
-        }
-      })
-      .toMatchObject({
-        checking: false,
-        task: { status: 'paused', cursor },
-        entry: { failures, status: failures < 5 ? 'uncertain' : 'abnormal' }
-      })
-  }
-  await expect(page.getByText('多次核验未能继续收藏采集。已保留进度，建议明天再试。')).toBeVisible()
+  const paused = (await invoke('snapshot')).data.favorites
   await app.evaluate(() => {
     ;(globalThis as any).__favoriteCheckpointGap = 'skip'
   })
   await check.click()
   await expect
-    .poll(async () => (await invoke('snapshot')).data.favorites, { timeout: 25000 })
-    .toMatchObject({ status: 'completed', foldersDone: 2 })
+    .poll(async () => (await invoke('snapshot')).data.health)
+    .toMatchObject({ status: 'normal', checking: false })
+  expect((await invoke('snapshot')).data.favorites).toEqual(paused)
+  const card = page.getByRole('region', { name: '收藏同步', exact: true })
+  await expect(card).toContainText('稍后点击「向下采集」继续')
+  await card.getByRole('button', { name: '向下采集', exact: true }).click()
+  await expect
+    .poll(async () => (await invoke('snapshot')).data.favorites, { timeout: 30000 })
+    .toMatchObject({ id: paused.id, status: 'partial', foldersDone: 2 })
   expect((await invoke('query', { accountId, source: 'favorites' })).data.total).toBe(4)
-  expect(
-    (await invoke('runtimeEvents', { accountId })).data.filter(
-      (event: any) => event.code === 'FAVORITE_PAGE_SKIPPED'
-    )
-  ).toHaveLength(1)
   const requests = await app.evaluate(() =>
     ((globalThis as any).__favoriteRequests as { path: string; cursor: string }[])
       .filter((entry) => entry.path.includes('/aweme/listcollection/'))
@@ -7475,16 +8260,38 @@ test('verifies the blocked favorite cursor five times, then skips one proven gap
   )
   expect(requests).toEqual([
     '0',
-    ...Array(8).fill(cursor),
+    cursor,
+    '0',
+    cursor,
+    cursor,
     '9007199254740993989',
     '9007199254740993990',
     '9007199254740993990'
   ])
+  if (process.env.MYLIKE_EXPECT_PAGE_COUNTS === '1') {
+    const dir = join(await app.evaluate(({ app }) => app.getPath('userData')), '采集页统计')
+    const files = readdirSync(dir)
+    for (const name of ['全部收藏', '收藏夹列表', '夹内作品']) {
+      expect(files.some((file) => file.startsWith(name + '-'))).toBe(true)
+    }
+    for (const file of files) expect(readFileSync(join(dir, file), 'utf8')).toMatch(/^(?:\d+\n)+$/)
+  }
 })
 
 test('fills missing like order from Douyin and uses it for sequential playback', async () => {
   test.setTimeout(testTimeout(60000))
   const { accountId, ids } = await prepareQueue(4)
+  // Fresh collections have ranks. Model an older library in this test's isolated profile.
+  await app.evaluate(({ app }, accountId) => {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
+    const { join } = process.getBuiltinModule('node:path') as typeof import('node:path')
+    const db = new DatabaseSync(join(app.getPath('userData'), 'mylike.sqlite'))
+    try {
+      db.prepare('DELETE FROM liked_order WHERE accountId=?').run(accountId)
+    } finally {
+      db.close()
+    }
+  }, accountId)
   await expect(page.locator('.work-card h3').first()).toHaveText('队列作品 4')
   const year = page.getByRole('combobox', { name: '年份筛选' })
   const month = page.getByRole('combobox', { name: '月份筛选' })
@@ -7513,3 +8320,117 @@ test('fills missing like order from Douyin and uses it for sequential playback',
     .toMatchObject({ work: { id: ids[0] }, next: { id: ids[1] }, total: 4 })
   expect((await invoke('query', { accountId, sort: 'liked' })).data.unrankedLikes).toBe(0)
 })
+
+test('animates search, filter tabs and charts and respects reduced motion', async () => {
+  await prepareQueue(3)
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const field = page.locator('.search-field')
+  await expect(field).toHaveCSS('transition-duration', '0.5s, 0.3s, 0.3s')
+  const input = field.getByRole('searchbox')
+  await input.fill('测试')
+  await input.press('Enter')
+  await input.blur()
+  await field.getByRole('button', { name: '清空搜索' }).click()
+  await expect(input).toHaveValue('')
+  const tabs = page.locator('.segmented')
+  await expect
+    .poll(() => tabs.evaluate((el) => getComputedStyle(el, '::before').transitionDuration))
+    .toBe('0.32s')
+  await tabs.getByRole('button', { name: '视频', exact: true }).click()
+  await expect
+    .poll(() => tabs.evaluate((el) => new DOMMatrix(getComputedStyle(el, '::before').transform).m41))
+    .toBeGreaterThan(35)
+  const time = async (hour: number) => {
+    const date = new Date()
+    date.setHours(hour, 0, 0, 0)
+    await page.clock.setFixedTime(date)
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  }
+  await time(5)
+  await page.getByRole('button', { name: '仪表盘', exact: true }).click()
+  const greeting = page.locator('.dashboard-hero h2')
+  await expect(greeting).toContainText('早上好')
+  await time(12)
+  await expect(greeting).toContainText('下午好')
+  await time(18)
+  await expect(greeting).toContainText('晚上好')
+  await expect(page.locator('.leader b').first()).toHaveCSS('animation-duration', '0.55s')
+  await page.getByRole('button', { name: '按月', exact: true }).click()
+  const bar = page.locator('.chart-column i').first()
+  await expect(bar).toHaveCSS('animation-duration', '0.48s')
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await expect
+    .poll(() => bar.evaluate((el) => parseFloat(getComputedStyle(el).animationDuration)))
+    .toBeLessThan(0.001)
+})
+
+if (process.env.MYLIKE_SOAK)
+  test('profiles sustained playback memory', async ({}, info) => {
+    const small = process.env.MYLIKE_SOAK === 'small'
+    test.setTimeout(1800000)
+    const count = Number(process.env.MYLIKE_TRACKS || 600)
+    await prepareQueue(count)
+    const prefs = (await invoke('snapshot')).data.playbackPreferences
+    await invoke('playbackPreferences', {
+      preferences: { ...prefs, continuous: false, volume: 0, pauseOnBlur: false }
+    })
+    await page.locator('.work-card').first().click()
+    await readyVideo(0)
+    if (small) await page.getByRole('button', { name: '小窗播放' }).click()
+    const cdp = await page.context().newCDPSession(page)
+    const start = Date.now()
+    const sample = async (index: number) => {
+      const processes = await app.evaluate(({ app, BrowserWindow }) => {
+        const ui = BrowserWindow.getAllWindows().find((w) =>
+          w.webContents.getURL().startsWith('mylike://ui/')
+        )!
+        return {
+          size: ui.getSize(),
+          metrics: app.getAppMetrics().map((m) => ({
+            type: m.pid === ui.webContents.getOSProcessId() ? 'UI' : m.type,
+            pid: m.pid,
+            ws: m.memory.workingSetSize,
+            priv: m.memory.privateBytes
+          }))
+        }
+      })
+      const heap = await cdp.send('Runtime.getHeapUsage')
+      const dom = await cdp.send('Memory.getDOMCounters')
+      const row = {
+        index,
+        seconds: Math.round((Date.now() - start) / 1000),
+        ...processes,
+        heap: heap.usedSize,
+        ...dom
+      }
+      writeFileSync(info.outputPath('samples.jsonl'), JSON.stringify(row) + '\n', { flag: 'a' })
+    }
+    for (let i = 1; i <= count; i++) {
+      await page.waitForFunction(
+        (n) => {
+          const v = document.querySelector('video')
+          return (
+            document.querySelector('.player-queue-position')?.textContent?.startsWith(n + ' / ') &&
+            v &&
+            v.readyState >= 2 &&
+            v.currentTime >= 0.85 &&
+            !v.paused
+          )
+        },
+        i,
+        { timeout: 20000, polling: 100 }
+      )
+      if (i === 1 || i % 10 === 0) await sample(i)
+      if (i < count) await page.keyboard.press('PageDown')
+    }
+    await cdp.send('HeapProfiler.collectGarbage')
+    await sample(count + 1)
+    if (small) {
+      await page.keyboard.press('Escape')
+      await expect(page.locator('.small-player')).toHaveCount(0)
+    }
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.player-view')).toHaveCount(0)
+    await page.waitForTimeout(15000)
+    await sample(count + 2)
+  })

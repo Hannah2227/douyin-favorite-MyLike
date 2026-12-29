@@ -1,3 +1,4 @@
+import { historicalBackup } from '../helpers/storage-fixtures'
 import { afterEach, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
@@ -257,7 +258,7 @@ it(
       items: [],
       hasMore: false
     })
-    store.call('backup', { reason: 'manual' })
+    historicalBackup(store)
     store.call('removeAccount', { accountId: 'a' })
     expect(() =>
       store.call('appendRuntimeEvent', { accountId: 'a', event: { kind: 'task', message: '迟到事件' } })

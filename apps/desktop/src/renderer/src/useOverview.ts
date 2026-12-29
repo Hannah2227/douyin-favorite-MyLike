@@ -1,9 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { LibraryOverview } from '../../shared/contracts'
 import { call } from './api'
 
 /** Aggregates belong to an account, independently of the library's current filters. */
-export function useOverview(accountId: string | null, revision: number, visible: boolean) {
+export function useOverview(
+  accountId: string | null,
+  revision: number,
+  visible: boolean,
+  collecting: boolean
+) {
   const [result, setResult] = useState<{ accountId: string; data?: LibraryOverview; error?: string } | null>(
     null
   )
@@ -26,21 +31,39 @@ export function useOverview(accountId: string | null, revision: number, visible:
       window.removeEventListener('focus', checkDay)
     }
   }, [accountId, visible])
+  const latest = useRef(revision)
+  useEffect(() => {
+    latest.current = revision
+  }, [revision])
+  // Keep the sampling clock independent of page commits. Always refresh
+  // immediately on entry, manual retry, midnight and collection stop.
+  const immediateRevision = collecting ? null : revision
   useEffect(() => {
     if (!accountId || !visible) return
     let current = true
-    void call(window.mylike.invoke('libraryOverview', { accountId })).then(
-      (data) => {
+    let loading = false
+    let requested: number | undefined
+    const refresh = async () => {
+      if (loading || requested === latest.current) return
+      requested = latest.current
+      loading = true
+      try {
+        const data = await call(window.mylike.invoke('libraryOverview', { accountId }))
         if (current) setResult({ accountId, data })
-      },
-      (error) => {
-        if (current) setResult({ accountId, error: error.message })
+      } catch (error) {
+        if (current)
+          setResult({ accountId, error: error instanceof Error ? error.message : '统计暂时不可用。' })
+      } finally {
+        loading = false
       }
-    )
+    }
+    void refresh()
+    const timer = collecting ? setInterval(refresh, 5000) : undefined
     return () => {
       current = false
+      clearInterval(timer)
     }
-  }, [accountId, revision, visible, retry, day])
+  }, [accountId, immediateRevision, collecting, visible, retry, day])
   const scoped = result?.accountId === accountId ? result : null
   return {
     data: scoped?.data ?? null,

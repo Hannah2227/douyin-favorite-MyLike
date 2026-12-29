@@ -40,7 +40,7 @@ it('keeps authentication, verification, temporary refusal and explicit refusal d
     '登录正确的抖音账号'
   )
   expect(favoriteWriteMessage(new CommandError('VERIFICATION_REQUIRED', 'raw'), 'save')).toContain('完成验证')
-  expect(favoriteWriteMessage(new CommandError('RATE_LIMITED', 'raw'), 'create')).toContain('请稍后重新读取')
+  expect(favoriteWriteMessage(new CommandError('RATE_LIMITED', 'raw'), 'create')).toContain('等一两天')
   const rejected = favoriteWriteMessage(new CommandError('API_REJECTED', 'raw'), 'save')
   expect(rejected).toContain('抖音未接受这一步操作')
   expect(rejected).not.toContain('结果未确认')

@@ -1,4 +1,6 @@
-import type { Dispatch, ReactNode, SetStateAction } from 'react'
+import { Shuffle } from 'lucide-react'
+import { AnimatedCheck } from './AnimatedCheck'
+import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import {
   ArrowRight,
   ChevronLeft,
@@ -14,13 +16,13 @@ import {
   FolderOpen,
   Trash2,
   Copy,
-  FolderInput,
-  Shuffle
+  FolderInput
 } from 'lucide-react'
-import type { Account, LocalTransfer, Work, QueueState } from '../../shared/contracts'
+import type { Account, LocalTransfer, Work, ResumePoint } from '../../shared/contracts'
 import type { Library } from './useLibrary'
 import { Select } from './Select'
 import { useDragSelection } from './useDragSelection'
+import { ResumeBanner } from './ResumeBanner'
 import { CoverArtwork } from './CoverArtwork'
 import { WorkTypeBadge } from './WorkTypeBadge'
 
@@ -46,9 +48,9 @@ type Props = {
   remove?: () => void
   unlike?: () => void
   shuffle: () => void
-  resume: QueueState | null
-  continuePlayback: () => void
-  dismissPlayback: () => void
+  resume: ResumePoint[]
+  continuePlayback: (point: ResumePoint) => void
+  dismissPlayback: (point: ResumePoint) => void
 }
 export function LibraryView({
   library,
@@ -93,6 +95,17 @@ export function LibraryView({
     selection,
     pendingChanges
   } = library
+  // Retain the grid, focus target and scroll anchor. Drop only the hidden images
+  // after the transition, then restore them as soon as the return animation starts.
+  const [suspendCovers, setSuspendCovers] = useState(false)
+  useEffect(() => {
+    if (library.visible) {
+      setSuspendCovers(false)
+      return
+    }
+    const timer = setTimeout(() => setSuspendCovers(true), 1000)
+    return () => clearTimeout(timer)
+  }, [library.visible])
   const { year: activeYear, month } = library.filter
   const years =
     typeof activeYear === 'number' && !page.years.includes(activeYear)
@@ -112,26 +125,20 @@ export function LibraryView({
       <div className="library-scroll" ref={scroll}>
         <div ref={library.controls}>
           {header}
-          {resume && (
-            <div className="resume-banner">
-              <span>
-                上次看到：{resume.work.title || '未命名作品'}
-                <small>
-                  第 {resume.index + 1} / {resume.total} 条 · {Math.floor(resume.position.seconds)} 秒
-                </small>
-              </span>
-              <button disabled={busy} onClick={continuePlayback}>
-                <Play size={14} />
-                继续回看
-              </button>
-              <button disabled={busy} aria-label="不再提示上次播放" onClick={dismissPlayback}>
-                <X size={14} />
-              </button>
-            </div>
+          {resume.length > 0 && (
+            <ResumeBanner
+              points={resume}
+              busy={busy}
+              covers={!suspendCovers || library.visible}
+              play={continuePlayback}
+              dismiss={dismissPlayback}
+            />
           )}
-          {hasScope && (
-            <div className="filter-bar">
-              <div className="segmented">
+        </div>
+        {hasScope && (
+          <div className="library-list-toolbar" ref={library.toolbar}>
+            <div className="list-caption filter-bar">
+              <div className="segmented sliding-tabs">
                 {(['all', 'video', 'gallery'] as const).map((value, i) => (
                   <button
                     key={value}
@@ -139,82 +146,91 @@ export function LibraryView({
                     className={type === value ? 'selected' : ''}
                     onClick={() => setType(value)}
                   >
-                    {['全部内容', '视频', '图集'][i]}
+                    <span>{['全部', '视频', '图集'][i]}</span>
                   </button>
                 ))}
               </div>
-              <div className="range-play-actions">
-                <button className="primary" disabled={!page.total || querying || busy} onClick={shuffle}>
-                  <Shuffle size={14} />
-                  {selection.ids.size ? '随机播放所选' : '随机播放'}
-                </button>
-              </div>
-              <Select
-                label="年份筛选"
-                disabled={sort === 'liked' || (!!page.yearsUnavailable && year === null)}
-                value={String(activeYear ?? '')}
-                options={[
-                  { value: '', label: '全部年份' },
-                  ...years.map((y) => ({ value: String(y), label: `${y} 年` })),
-                  ...(!readOnly ? [{ value: 'unknown', label: '未知年份' }] : [])
-                ]}
-                onChange={(value) => setYear(value === 'unknown' ? value : value ? Number(value) : null)}
-              />
-              <Select
-                label="月份筛选"
-                disabled={sort === 'liked' || activeYear === 'unknown'}
-                value={String(month ?? '')}
-                options={[
-                  { value: '', label: '全部月份' },
-                  ...Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 月` }))
-                ]}
-                onChange={(value) => setMonth(value ? Number(value) : null)}
-              />
-              {!readOnly && (
-                <Select
-                  label="排序方式"
-                  value={sort}
-                  options={[
-                    { value: 'published', label: '按发布时间' },
-                    { value: 'liked', label: '按点赞时间' }
-                  ]}
-                  onChange={(value) => setSort(value === 'liked' ? 'liked' : 'published')}
-                />
-              )}
-            </div>
-          )}
-        </div>
-        {hasScope && (
-          <div className="library-list-toolbar" ref={library.toolbar}>
-            <div className="list-caption">
-              <span>
-                {querying
+              <span className="result-total" aria-busy={querying}>
+                {querying && !library.previewing
                   ? '正在查询…'
                   : library.loadError && !page.items.length
                     ? '读取失败'
                     : `${page.total} 条内容`}
               </span>
-              <div className="list-actions">
-                {exportMobileLibrary && (
-                  <button disabled={busy} onClick={exportMobileLibrary}>
-                    <ArrowDownToLine size={15} />
-                    导出清单
-                  </button>
-                )}
+
+              {exportMobileLibrary && (
                 <button
-                  disabled={!page.total || busy}
+                  className="export-list"
+                  aria-label="导出清单"
+                  title="导出清单"
+                  disabled={busy}
+                  onClick={exportMobileLibrary}
+                >
+                  <ArrowDownToLine size={15} />
+                </button>
+              )}
+              <div className="date-filters">
+                <Select
+                  label="年份筛选"
+                  disabled={library.ignoreDate || (!!page.yearsUnavailable && year === null)}
+                  value={String(activeYear ?? '')}
+                  options={[
+                    { value: '', label: '全部年份' },
+                    ...years.map((y) => ({ value: String(y), label: `${y} 年` })),
+                    ...(!readOnly ? [{ value: 'unknown', label: '未知年份' }] : [])
+                  ]}
+                  onChange={(value) => setYear(value === 'unknown' ? value : value ? Number(value) : null)}
+                />
+                <Select
+                  label="月份筛选"
+                  disabled={library.ignoreDate || activeYear === 'unknown'}
+                  value={String(month ?? '')}
+                  options={[
+                    { value: '', label: '全部月份' },
+                    ...Array.from({ length: 12 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} 月` }))
+                  ]}
+                  onChange={(value) => setMonth(value ? Number(value) : null)}
+                />
+                {(!readOnly || library.watched) && (
+                  <Select
+                    label="排序方式"
+                    value={sort}
+                    options={[
+                      { value: 'published', label: '按发布时间' },
+                      library.watched
+                        ? { value: 'watched', label: '按观看顺序' }
+                        : { value: 'liked', label: '按点赞时间' }
+                    ]}
+                    onChange={(value) =>
+                      setSort(value === 'watched' ? 'watched' : value === 'liked' ? 'liked' : 'published')
+                    }
+                  />
+                )}
+              </div>
+              <div className="list-actions">
+                <button
+                  aria-label={selection.enabled ? '退出选择' : '批量选择'}
+                  title={selection.enabled ? '退出选择' : '批量选择'}
+                  disabled={library.previewing || !page.total || busy}
                   onClick={selection.enabled ? selection.clear : selection.enable}
                 >
                   <CheckSquare size={15} />
-                  {selection.enabled ? '退出选择' : '批量选择'}
+                  <span>{selection.enabled ? '退出选择' : '批量选择'}</span>
+                </button>
+              </div>
+
+              <div className="range-play-actions">
+                <button className="primary" disabled={!page.total || querying || busy} onClick={shuffle}>
+                  {selection.ids.size ? '随机播放所选' : '随机播放'}
+                  <Shuffle size={16} aria-hidden="true" />
                 </button>
               </div>
             </div>
             {selection.enabled && (
               <div className="batch-bar" aria-label="批量操作">
                 <strong aria-live="polite">已选 {selection.ids.size} 条</strong>
-                <button disabled={busy || querying} onClick={selectAll}>
-                  选择全部筛选结果
+                <button title="选中所有页的筛选结果" disabled={busy || querying} onClick={selectAll}>
+                  全选
                 </button>
                 <button
                   disabled={busy || querying || !page.total}
@@ -222,9 +238,6 @@ export function LibraryView({
                   onClick={invertSelection}
                 >
                   反选
-                </button>
-                <button disabled={!selection.ids.size || busy} onClick={selection.clear}>
-                  清空选择
                 </button>
                 {addToLocal && (
                   <button disabled={!selection.ids.size || busy} onClick={addToLocal}>
@@ -250,7 +263,7 @@ export function LibraryView({
                     {library.folderId ? '移出此文件夹' : '从本地库移除'}
                   </button>
                 )}
-                {pendingChanges && <span>内容有更新，清空选择后刷新。</span>}
+                {pendingChanges && <span>内容有更新，退出选择后刷新。</span>}
                 {unlike && (
                   <button
                     className="danger-button"
@@ -264,7 +277,12 @@ export function LibraryView({
             )}
           </div>
         )}
-        <div className="library-grid-area" ref={library.gridArea}>
+        <div
+          className="library-grid-area"
+          ref={library.gridArea}
+          inert={library.previewing}
+          aria-busy={querying}
+        >
           {sort !== 'liked' && page.yearsUnavailable && !library.loadError && (
             <div className="library-load-error" role="status" aria-label="年份筛选提示">
               <span>年份筛选暂时不可用，作品仍可浏览。</span>
@@ -407,7 +425,7 @@ export function LibraryView({
                             title={work.title}
                           >
                             <div className="cover">
-                              <CoverArtwork url={work.coverUrl} />
+                              <CoverArtwork url={library.visible || !suspendCovers ? work.coverUrl : null} />
                               <WorkTypeBadge mediaType={work.mediaType} isLive={work.isLive} />
                               <span className="play-hover">
                                 <Play size={24} fill="currentColor" />
@@ -424,7 +442,7 @@ export function LibraryView({
                             </p>
                           </button>
                           {selection.enabled && (
-                            <input
+                            <AnimatedCheck
                               className="work-select"
                               type="checkbox"
                               aria-label={`选择 ${work.title || work.id}`}
@@ -459,6 +477,7 @@ export function LibraryView({
       {library.paginated && page.total > 0 && (
         <form
           className="library-pagination"
+          inert={library.previewing}
           aria-label="内容分页"
           noValidate
           onSubmit={(event) => {
@@ -482,10 +501,17 @@ export function LibraryView({
             <ChevronLeft size={14} />
           </button>
           <label>
-            第{' '}
             <input
               key={JSON.stringify(library.filter) + library.pageNumber}
               name="page"
+              title="输入页码，按回车跳转"
+              onFocus={(e) => e.currentTarget.select()}
+              onBlur={(e) => {
+                e.currentTarget.value = String(library.pageNumber)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') e.currentTarget.blur()
+              }}
               aria-label="页码"
               type="number"
               min={1}
@@ -498,7 +524,7 @@ export function LibraryView({
                 }
               }}
             />{' '}
-            / {library.pageCount} 页
+            / {library.pageCount}
           </label>
           <button
             type="button"

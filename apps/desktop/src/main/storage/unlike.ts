@@ -20,7 +20,21 @@ export class UnlikeStore {
   constructor(
     private readonly db: DatabaseSync,
     private readonly transaction: <T>(action: () => T) => T
-  ) {}
+  ) {
+    // Old tasks can still block a write. Only index outstanding checks.
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS unlike_unknown_tasks ON unlike_items(taskId) WHERE status='unknown'"
+    )
+  }
+  unknownCount(accountId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT count(*) AS n FROM unlike_items i CROSS JOIN unlike_tasks t ON t.id=i.taskId
+       WHERE i.status='unknown' AND t.accountId=?`
+      )
+      .get(accountId)!
+    return Number(row.n)
+  }
   private task(accountId: string, taskId?: string): UnlikeTask | null {
     const row = this.db
       .prepare(
@@ -107,12 +121,30 @@ export class UnlikeStore {
       case 'unlikeTask':
         return this.task(input.accountId, input.taskId)
       case 'unlikeHistory':
+        // Cap only ordinary history. Count items for the visible tasks in one
+        // statement so the pinning decision and displayed counts agree.
         return this.db
           .prepare(
-            'SELECT id FROM unlike_tasks WHERE accountId=? ORDER BY createdAt DESC,rowid DESC LIMIT 50'
+            `WITH unresolved AS (
+               SELECT DISTINCT i.taskId AS id FROM unlike_items i CROSS JOIN unlike_tasks t ON t.id=i.taskId
+               WHERE i.status='unknown' AND t.accountId=?
+             ), recent AS (
+               SELECT id FROM unlike_tasks WHERE accountId=? AND id NOT IN (SELECT id FROM unresolved)
+               ORDER BY createdAt DESC,rowid DESC LIMIT 50
+             ), visible AS (
+               SELECT id FROM unresolved UNION ALL SELECT id FROM recent
+             )
+             SELECT t.*,count(i.taskId) AS total,
+               count(*) FILTER (WHERE i.status='pending') AS pending,
+               count(*) FILTER (WHERE i.status='inflight') AS inflight,
+               count(*) FILTER (WHERE i.status='success') AS success,
+               count(*) FILTER (WHERE i.status='failed') AS failed,
+               count(*) FILTER (WHERE i.status='unknown') AS unknown
+             FROM visible v CROSS JOIN unlike_tasks t ON t.id=v.id
+             LEFT JOIN unlike_items i ON i.taskId=t.id
+             GROUP BY t.rowid ORDER BY (unknown>0) DESC,t.createdAt DESC,t.rowid DESC`
           )
-          .all(input.accountId)
-          .map((row) => this.task(input.accountId, String(row.id)))
+          .all(input.accountId, input.accountId)
       case 'unlikeItems': {
         const task = this.task(input.accountId, input.taskId)!
         return {
@@ -218,10 +250,22 @@ export class UnlikeStore {
           )
             throw new AppError('BUSY', '请先停止当前任务。')
         }
-        this.db
-          .prepare('UPDATE unlike_tasks SET status=?,reason=?,errorCode=?,updatedAt=? WHERE id=?')
-          .run(input.status, input.reason, input.errorCode ?? null, Date.now(), task.id)
-        return this.task(input.accountId, task.id)
+        return this.transaction(() => {
+          if (input.unsentWorkId !== undefined) {
+            if (task.status !== 'running' || input.status !== 'stopped')
+              throw new AppError('TASK_CHANGED', '任务已变化，不能撤销预留。')
+            const released = this.db
+              .prepare(
+                "UPDATE unlike_items SET status='pending',updatedAt=? WHERE taskId=? AND workId=? AND status='inflight'"
+              )
+              .run(Date.now(), task.id, input.unsentWorkId)
+            if (released.changes !== 1) throw new AppError('TASK_CHANGED', '条目已变化，不能撤销预留。')
+          }
+          this.db
+            .prepare('UPDATE unlike_tasks SET status=?,reason=?,errorCode=?,updatedAt=? WHERE id=?')
+            .run(input.status, input.reason, input.errorCode ?? null, Date.now(), task.id)
+          return this.task(input.accountId, task.id)
+        })
       }
       case 'unlikeNext': {
         const task = this.task(input.accountId, input.taskId)!

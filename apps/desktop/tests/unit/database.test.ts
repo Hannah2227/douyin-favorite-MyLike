@@ -1,9 +1,12 @@
+import { migrationBackup } from '../../src/main/storage/migration-backup'
+import { historicalBackup, removeLikes } from '../helpers/storage-fixtures'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { Store } from '../../src/main/storage/database'
+import { writeMobileLibrary } from '../../src/main/storage/mobile-library'
 import { saveMobileLibrary } from '../../src/main/mobile-export'
 import type { Work } from '../../src/shared/contracts'
 
@@ -18,6 +21,14 @@ function setup() {
   store.call('createAccount', { id: 'a', name: 'A' })
   store.call('bindAccount', { accountId: 'a', remoteId: 'remote-a', nickname: 'A', avatarUrl: null })
   return { file, store }
+}
+function readExport(store: Store, accountId: string, source: 'favorites' | 'likes' = 'likes') {
+  let text = ''
+  const result = writeMobileLibrary(store['db'], accountId, source, (chunk) => {
+    text += chunk
+  })
+  expect(result.bytes).toBe(Buffer.byteLength(text))
+  return { ...result, text }
 }
 const item = (id = '123'): Work => ({
   id,
@@ -100,7 +111,7 @@ describe('SQLite transactions and account ownership', () => {
       hasMore: false
     })
     store.call('favoriteConfirm', { accountId: 'a', remoteId: 'remote-a', work: item('10') })
-    const { text, count } = store.call('mobileLibraryExport', { accountId: 'a' })
+    const { text, count } = readExport(store, 'a')
     const exportFile = JSON.parse(text)
     expect(count).toBe(3)
     expect(exportFile).toMatchObject({
@@ -151,12 +162,42 @@ describe('SQLite transactions and account ownership', () => {
   it('keeps the MyLike data directory out of bounds for exported files', async () => {
     const { file } = setup()
     const target = join(dirname(file), 'export.json')
-    await expect(saveMobileLibrary(target, '{}', dirname(file))).rejects.toMatchObject({
+    await expect(saveMobileLibrary(target, dirname(file), vi.fn(), vi.fn())).rejects.toMatchObject({
       code: 'EXPORT_LOCATION'
     })
     expect(readdirSync(dirname(file))).not.toContain('export.json')
   })
 
+  it('streams chunks without truncating or publishing an interrupted file', async () => {
+    const { store, file } = setup()
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      items: Array.from({ length: 1300 }, (_, i) => ({ ...item(String(i)), title: '内容 " 😀'.repeat(20) })),
+      cursor: '0',
+      hasMore: false
+    })
+    const chunks: string[] = []
+    const result = writeMobileLibrary(store['db'], 'a', 'likes', (chunk) => chunks.push(chunk))
+    expect(result.count).toBe(1300)
+    expect(chunks.length).toBeGreaterThan(2)
+    expect(JSON.parse(chunks.join('')).items).toHaveLength(1300)
+    const target = join(dirname(file), 'existing.json')
+    writeFileSync(target, 'old')
+    await expect(
+      saveMobileLibrary(
+        target,
+        mkdtempSync(join(dirname(file), 'data-')),
+        async (fd) => {
+          writeFileSync(fd, chunks[0]!)
+          throw new Error('write interrupted')
+        },
+        (fn) => fn()
+      )
+    ).rejects.toMatchObject({ code: 'EXPORT_WRITE_FAILED' })
+    expect(readFileSync(target, 'utf8')).toBe('old')
+    expect(readdirSync(dirname(file)).some((f) => f.endsWith('.tmp'))).toBe(false)
+  })
   it('exports only the current account favorites and keeps all their folder memberships', () => {
     const { store } = setup()
     const work = item('7637322941528689935')
@@ -178,7 +219,7 @@ describe('SQLite transactions and account ownership', () => {
     store.call('bindAccount', { accountId: 'b', remoteId: 'remote-b', nickname: 'B', avatarUrl: null })
     store.call('favoriteConfirm', { accountId: 'b', remoteId: 'remote-b', work: item('9'), folder })
 
-    const { text, count } = store.call('mobileLibraryExport', { accountId: 'a', source: 'favorites' })
+    const { text, count } = readExport(store, 'a', 'favorites')
     const result = JSON.parse(text)
     expect(count).toBe(1)
     expect(result).toMatchObject({
@@ -196,7 +237,7 @@ describe('SQLite transactions and account ownership', () => {
       ])
     )
     expect(result.folders).toHaveLength(3)
-    const other = JSON.parse(store.call('mobileLibraryExport', { accountId: 'b', source: 'favorites' }).text)
+    const other = JSON.parse(readExport(store, 'b', 'favorites').text)
     expect(other.folders[0].id).not.toBe(
       result.folders.find(({ title }: { title: string }) => title === '摄影').id
     )
@@ -236,7 +277,7 @@ describe('SQLite transactions and account ownership', () => {
     })
     const summary = store.call('libraryOverview', { accountId: 'a' })
     expect(summary).toMatchObject({ accountId: 'a', total: 5, videos: 3, galleries: 2, live: 1 })
-    store.call('deleteLocal', { accountId: 'a', workIds: ['1', '3'] })
+    removeLikes(store, ['1', '3'])
     expect(store.call('libraryOverview', { accountId: 'a' })).toMatchObject({
       total: 3,
       videos: 2,
@@ -249,6 +290,70 @@ describe('SQLite transactions and account ownership', () => {
       galleries: 0,
       live: 0
     })
+  })
+  it('reuses aggregates but refreshes daily previews, covers, folder counts and external edits', () => {
+    const { store, file } = setup()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2024, 1, 28, 12))
+    const a = { accountId: 'a' }
+    const bound = { ...a, remoteId: 'remote-a' }
+    const overview = () => store.call('libraryOverview', a)
+    store.call('savePage', {
+      ...bound,
+      cursor: '0',
+      hasMore: false,
+      items: [
+        { ...item('1'), publishedAt: new Date(2020, 1, 29, 23, 59).getTime() / 1000 },
+        { ...item('2'), publishedAt: new Date(2021, 2, 1).getTime() / 1000 },
+        { ...item('3'), publishedAt: 0 }
+      ]
+    })
+    const spy = vi.spyOn(store['db'], 'prepare')
+    const aggregates = () => spy.mock.calls.filter(([sql]) => sql.includes('GROUP BY nickname')).length
+    expect(overview().anniversary.items).toEqual([])
+    vi.setSystemTime(new Date(2024, 1, 29, 12))
+    expect(overview().anniversary.items.map((w) => w.id)).toEqual(['1'])
+    const coverUrl = 'https://fixture.douyinpic.com/new.jpg'
+    store.call('workCover', { ...a, workId: '1', coverUrl })
+    expect(overview().anniversary.items[0]?.coverUrl).toBe(coverUrl)
+    expect(overview().years.at(-1)).toEqual({ year: null, count: 1 })
+    expect(aggregates()).toBe(1)
+    store.call('favoriteRememberFolder', {
+      ...bound,
+      folder: { id: '4', title: 'test', remoteCount: 0, localCount: 0 }
+    })
+    expect(overview().folders).toBe(1)
+    const db = new DatabaseSync(file)
+    try {
+      db.exec("UPDATE works SET author='changed'")
+    } finally {
+      db.close()
+    }
+    expect(overview().authors).toEqual([{ nickname: 'changed', count: 3 }])
+    expect(aggregates()).toBe(3)
+  })
+  it('groups activity by local publication month and opens exact dates without matching titles', () => {
+    const { store } = setup()
+    const date = new Date(2024, 1, 29).getTime() / 1000
+    const midnight = new Date(2024, 2, 1).getTime() / 1000
+    const save = (items: ReturnType<typeof item>[]) =>
+      store.call('savePage', { accountId: 'a', remoteId: 'remote-a', cursor: '0', hasMore: false, items })
+    save([
+      { ...item('1'), publishedAt: date },
+      { ...item('2'), publishedAt: midnight - 1 },
+      { ...item('3'), publishedAt: midnight, title: '2024/02/29' }
+    ])
+    const overview = () => store.call('libraryOverview', { accountId: 'a' })
+    const february = () => overview().months.find((m) => m.month === 2)?.count
+    expect(february()).toBe(2)
+    expect(overview().months.find((m) => m.month === 3)?.count).toBe(1)
+    const search = '2024/02/29'
+    expect(store.call('query', { ...query, search }).total).toBe(3)
+    expect(store.call('matchingIds', { ...query, search, publicationOnly: true }).sort()).toEqual(['1', '2'])
+    save([{ ...item('1'), publishedAt: midnight }])
+    expect(february()).toBe(1)
+    removeLikes(store, ['2'])
+    expect(february()).toBeUndefined()
   })
   it('adds publication date to keyword matches only for valid slash queries', () => {
     const { store } = setup()
@@ -267,12 +372,14 @@ describe('SQLite transactions and account ownership', () => {
     expect(ids('2024/11/30')).toEqual(['1'])
     expect(ids('*/11/30')).toEqual(['1', '3', '4'])
     expect(ids('2024/*/*')).toEqual(['1', '2'])
+    expect(ids('2024/11/*')).toEqual(['1'])
     expect(ids('*/*/29')).toEqual(['2'])
     expect(ids('*/2/29')).toEqual(['2'])
     expect(ids('2023/2/29')).toEqual([])
     expect(ids('2024/2/30')).toEqual(['3'])
     expect(ids('2024/11')).toEqual(['3'])
     expect(ids('2024年11月30日')).toEqual([])
+    expect(ids('文案')).toEqual(['3'])
     expect(ids('*/*/*')).toEqual(['1', '2'])
     store.call('favoriteConfirm', { accountId: 'a', remoteId: 'remote-a', work: november })
     expect(store.call('query', { ...query, search: '*/11/30', source: 'favorites' }).total).toBe(1)
@@ -442,7 +549,24 @@ describe('SQLite transactions and account ownership', () => {
       months: [1, 2, 3].map((month) => ({ year: 2024, month, count: 1 }))
     })
   })
-  it('selects the full filtered set and preserves that snapshot while new content arrives; local deletion stays account-scoped', () => {
+  it('rotates only validated automatic migration snapshots and keeps historical files', () => {
+    const { store, file } = setup()
+    const folder = join(dirname(file), 'backups')
+    const history = historicalBackup(store)
+    const original = readFileSync(join(folder, history.fileName))
+    migrationBackup(store['db'], file, 'before-v6')
+    const previous = readdirSync(folder)
+    expect(previous).toHaveLength(2)
+    const broken = new DatabaseSync(':memory:')
+    broken.close()
+    expect(() => migrationBackup(broken, file, 'before-v7')).toThrow()
+    expect(readdirSync(folder)).toEqual(previous)
+    migrationBackup(store['db'], file, 'before-v7')
+    expect(readdirSync(folder)).toHaveLength(2)
+    expect(readdirSync(folder)).toContainEqual(expect.stringMatching(/^before-v7-.*\.auto\.sqlite$/))
+    expect(readFileSync(join(folder, history.fileName)).equals(original)).toBe(true)
+  })
+  it('selects the full filtered set and preserves that snapshot while new content arrives without exporting IDs', () => {
     const { store, file } = setup(),
       items = Array.from({ length: 250 }, (_, i) => item(String(i + 1000)))
     const base = { accountId: 'a', remoteId: 'remote-a', cursor: '1', hasMore: true }
@@ -451,19 +575,63 @@ describe('SQLite transactions and account ownership', () => {
     store.call('bindAccount', { accountId: 'b', remoteId: 'remote-b', nickname: 'B', avatarUrl: null })
     store.call('savePage', { ...base, accountId: 'b', remoteId: 'remote-b', items: [items[0]!] })
     expect(store.call('query', query).items).toHaveLength(60)
-    const ids = store.call('matchingIds', query)
-    expect(ids).toHaveLength(250)
+    const initial = store.call('query', query)
+    const token = store.call('selectionStart', { ...query, total: 250 })
+    const selection = { token, count: 249, excludeIds: ['1000'] }
     store.call('savePage', { ...base, items: [item('9999')] })
+    store.call('savePage', { ...base, items: [{ ...items[1]!, publishedAt: 2000000000 }] })
+    const frozen = store.call('query', { ...query, selectionToken: token })
+    expect(frozen.total).toBe(250)
+    expect(frozen.items.map((w) => w.id)).toEqual(initial.items.map((w) => w.id))
+    const ids = store.call('matchingIds', { ...query, selection })
+    expect(ids).toHaveLength(100)
     expect(ids).not.toContain('9999')
-    expect(store.call('deleteLocal', { accountId: 'a', workIds: ids })).toEqual({ removed: 250 })
-    expect(store.call('query', query).items.map((w) => w.id)).toEqual(['9999'])
-    expect(store.call('query', { ...query, accountId: 'b' }).total).toBe(1)
-    const backup = new DatabaseSync(
-      join(dirname(file), 'backups', readdirSync(join(dirname(file), 'backups'))[0]!)
-    )
-    expect(backup.prepare('SELECT count(*) AS n FROM account_items WHERE accountId=?').get('a')?.n).toBe(251)
-    backup.close()
+    expect(ids).not.toContain('1000')
+    expect(() => store.call('matchingIds', { ...query, accountId: 'b', selection })).toThrow()
+    expect(
+      store.call('localAdd', { accountId: 'a', selection, workIds: [], folderIds: [], newFolder: '测试' })
+    ).toEqual({ count: 249 })
+    expect(store.call('localStatus', { accountId: 'a', workId: '9999' }).inLibrary).toBe(false)
+    const source = { type: 'selection' as const, source: 'likes' as const, selection }
+    expect(store.call('queueMonths', { accountId: 'a', source }).total).toBe(249)
+    expect(store.call('queueCreate', { accountId: 'a', source, mode: 'shuffle' }).total).toBe(249)
+    store.call('selectionEnd', { accountId: 'a', token })
+    expect(() => store.call('matchingIds', { ...query, selection })).toThrow()
+    expect(store['db'].prepare('SELECT count(*) AS n FROM temp.batch_snapshot').get()?.n).toBe(0)
+    expect(readdirSync(dirname(file))).not.toContain('backups')
   })
+  it.each(['likes', 'favorites'] as const)(
+    'never substitutes a later %s target for a missing selected work',
+    (source) => {
+      const { store } = setup()
+      const items = Array.from({ length: 104 }, (_, i) => item(String(i + 1000)))
+      const owner = { accountId: 'a', remoteId: 'remote-a' }
+      store.call('savePage', { ...owner, items, cursor: '0', hasMore: false })
+      if (source === 'favorites') {
+        for (const work of items) store.call('favoriteConfirm', { ...owner, work })
+      }
+      const filter = { ...query, source }
+      const token = store.call('selectionStart', { ...filter, total: 104 })
+      const selection = { token, excludeIds: ['1103'], count: 103 }
+      const ids = store.call('matchingIds', { ...filter, selection })
+      expect(ids).toHaveLength(100)
+      expect(ids[0]).toBe('1102')
+      const scope = { accountId: 'a', taskId: 'remove', workId: ids[0]! }
+      store.call('unlikeCreate', {
+        accountId: 'a',
+        id: scope.taskId,
+        mode: 'single',
+        source,
+        workIds: [scope.workId]
+      })
+      store.call('unlikeReserve', scope)
+      store.call('unlikeFinish', { ...scope, status: 'success', reason: null, errorCode: null })
+      expect(() => store.call('matchingIds', { ...filter, selection })).toThrow(/重新选择/)
+      expect(() => store.call('matchingIds', { ...filter, selectedIds: items.map((w) => w.id) })).toThrow(
+        /重新选择/
+      )
+    }
+  )
   it('selects all favorite matches and caps the cancellation targets in list order', () => {
     const { store, file } = setup()
     const items = Array.from({ length: 1305 }, (_, i) => ({
@@ -610,7 +778,11 @@ describe('SQLite transactions and account ownership', () => {
     })
     store.call('unlikeUpdate', { ...scope, status: 'stopped', reason: null })
     expect(store.call('query', query).total).toBe(104)
-    expect(store.call('deleteLocal', { accountId: 'a', workIds: ids }).removed).toBe(104)
+    removeLikes(
+      store,
+      ids.filter((id) => id !== chosen[0])
+    )
+    expect(store.call('query', query).total).toBe(0)
     expect(store.call('query', local).total).toBe(105)
     const queue = store.call('queueCreate', {
       accountId: 'a',
@@ -797,15 +969,17 @@ describe('SQLite transactions and account ownership', () => {
       cursor: '20',
       hasMore: true
     })
+    store.call('localAdd', { accountId: 'a', workIds: ['1', '2'], folderIds: [], newFolder: 'fixture' })
     const raw = new DatabaseSync(file)
     raw.exec(
-      "CREATE TRIGGER fail_local_delete BEFORE DELETE ON account_items WHEN OLD.workId='2' BEGIN SELECT RAISE(ABORT,'fixture storage failure'); END;"
+      "CREATE TRIGGER fail_local_delete BEFORE DELETE ON local_items WHEN OLD.workId='2' BEGIN SELECT RAISE(ABORT,'fixture storage failure'); END;"
     )
     raw.close()
-    expect(() => store.call('deleteLocal', { accountId: 'a', workIds: ['1', '2'] })).toThrow(
+    expect(() => store.call('localRemove', { accountId: 'a', workIds: ['1', '2'] })).toThrow(
       /fixture storage failure/
     )
     expect(store.call('query', query).total).toBe(2)
+    expect(store.call('query', { ...query, source: 'local' }).total).toBe(2)
     expect(store.call('checkpoint', { accountId: 'a' })?.cursor).toBe('20')
   })
   it('queries and selects a 50,000-row library with bounded result pages', () => {

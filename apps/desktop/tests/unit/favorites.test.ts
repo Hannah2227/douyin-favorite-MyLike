@@ -1,3 +1,4 @@
+import { historicalBackup, removeLikes } from '../helpers/storage-fixtures'
 import { dropFavoriteExtensions } from '../helpers/legacy-schema'
 import { afterEach, it, expect } from 'vitest'
 import { mkdtempSync, rmSync, readdirSync, writeFileSync } from 'node:fs'
@@ -121,7 +122,7 @@ it('stores favorites and folder scopes independently of likes and other accounts
     mode: 'sequence'
   })
   expect(queue).toMatchObject({ source: 'favorites', total: 1, work: { id: '2' } })
-  store.call('deleteLocal', { accountId: 'a', workIds: ['1'] })
+  removeLikes(store, ['1'])
   expect(store.call('query', { ...query, source: 'favorites' }).total).toBe(2)
   expect(store.call('queueState', { accountId: 'a' })?.work.id).toBe('2')
 })
@@ -310,8 +311,8 @@ it('removes an account from current data and all backup versions without losing 
     cursor: '0',
     hasMore: false
   })
-  store.call('backup', { reason: 'manual' })
-  const legacy = store.call('backup', { reason: 'manual' })
+  historicalBackup(store)
+  const legacy = historicalBackup(store)
   const old = new DatabaseSync(join(root, 'backups', legacy.fileName))
   try {
     dropFavoriteExtensions(old)
@@ -341,7 +342,7 @@ it('removes an account from current data and all backup versions without losing 
 it('preserves current account records when a historical backup cannot be redacted', () => {
   const { store, root } = setup()
   round(store)
-  store.call('backup', { reason: 'manual' })
+  historicalBackup(store)
   writeFileSync(join(root, 'backups', 'broken.sqlite'), 'broken')
   expect(() => store.call('removeAccount', { accountId: 'a' })).toThrow(/历史备份/)
   expect(store.call('accounts', undefined)).toHaveLength(2)

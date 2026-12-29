@@ -9,9 +9,11 @@ import { DouyinEngine } from './douyin/engine'
 import { safeMediaUrl } from './douyin/parse'
 import { Application, themeColors } from './application'
 import { AppError, publicError } from './errors'
-import { restoreWindowState } from './window-state'
+import { SmallWindow } from './small-window'
+import { applyWindowBounds, NORMAL_MIN, restoreWindowState } from './window-state'
 import { StorageLocation, StorageUnavailableError } from './storage-location'
 import { openProfileDatabase, recoverStorage } from './storage-recovery'
+import { finishPartitionRemovals } from './session-partitions'
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'mylike', privileges: { standard: true, secure: true, supportFetchAPI: true } }
@@ -107,12 +109,14 @@ async function chooseStorage(win: BrowserWindow): Promise<null> {
   }
 }
 
-async function bootstrap(): Promise<void> {
-  const directory = app.getPath('userData')
-  const { db, preferences } = await openProfileDatabase(join(directory, 'mylike.sqlite')).catch((error) => {
-    if (error instanceof AppError) throw new StorageUnavailableError(directory, error.message)
-    throw error
-  })
+async function bootstrap({
+  db,
+  preferences
+}: Awaited<ReturnType<typeof openProfileDatabase>>): Promise<void> {
+  const cleaned = await finishPartitionRemovals(app.getPath('sessionData'), () =>
+    db.call('accounts', undefined)
+  )
+  const cleanupWarning = cleaned ? undefined : '账号会话目录清理未完成，下次启动时会重试。'
   const remembered = preferences.rememberWindow
     ? restoreWindowState(
         await db.call('windowState', {}),
@@ -156,11 +160,12 @@ async function bootstrap(): Promise<void> {
       details.requestHeaders.Referer = 'https://www.douyin.com/'
     callback({ requestHeaders: details.requestHeaders })
   })
+  const workArea = screen.getPrimaryDisplay().workArea
   mainWindow = new BrowserWindow({
-    width: 1320,
-    height: 880,
-    minWidth: 920,
-    minHeight: 640,
+    width: Math.min(1240, workArea.width),
+    height: Math.min(820, workArea.height),
+    minWidth: NORMAL_MIN.width,
+    minHeight: NORMAL_MIN.height,
     ...(remembered
       ? { x: remembered.x, y: remembered.y, width: remembered.width, height: remembered.height }
       : {}),
@@ -183,13 +188,26 @@ async function bootstrap(): Promise<void> {
     }
   })
   const win = mainWindow
+  if (remembered) applyWindowBounds(win, remembered)
   win.webContents.setZoomFactor(preferences.zoom)
   if (remembered?.maximized) win.maximize()
+  const small = new SmallWindow(win, await db.call('windowState', { small: true }), (state) => {
+    void db
+      .call('windowState', { small: true, state })
+      .catch(() => console.warn('Small window bounds could not be saved'))
+  })
   win.on('close', (event) => {
     if (!quitting) {
       event.preventDefault()
-      app.quit()
+      if (small.active) small.change('leave')
+      else app.quit()
     }
+  })
+  win.webContents.on('did-start-loading', () => {
+    if (small.active) small.change('leave')
+  })
+  app.on('before-quit', () => {
+    if (small.active && !win.isDestroyed()) small.change('leave')
   })
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event) => event.preventDefault())
@@ -201,7 +219,8 @@ async function bootstrap(): Promise<void> {
     new DouyinEngine(changed, () => mainWindow),
     changed,
     () => mainWindow,
-    () => storage.warning
+    () => [storage.warning, cleanupWarning].filter(Boolean).join(' ') || undefined,
+    small
   )
   ipcMain.handle(CHANNEL, async (event, command: unknown, input: unknown) => {
     try {
@@ -209,6 +228,19 @@ async function bootstrap(): Promise<void> {
       const trusted = frameUrl && isUiUrl(frameUrl)
       if (event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || !trusted)
         throw new AppError('FORBIDDEN', '此页面无权调用应用能力。')
+      if (
+        command === 'smallWindow' &&
+        (input === 'enter' ||
+          input === 'leave' ||
+          input === 'pin' ||
+          input === 'unpin' ||
+          input === 'dragStart' ||
+          input === 'dragMove' ||
+          input === 'dragEnd' ||
+          input === 'showControls' ||
+          input === 'hideControls')
+      )
+        return { ok: true, data: small.change(input) }
       if (typeof command !== 'string' || !Object.hasOwn(commands, command))
         throw new AppError('INVALID_COMMAND', '不支持的操作。')
       const parsed = commands[command as Command].safeParse(input)
@@ -242,14 +274,20 @@ else {
     mainWindow?.show()
     mainWindow?.focus()
   })
-  void app
-    .whenReady()
-    .then(() => {
-      if (storageError) throw storageError
-      return bootstrap()
-    })
+  // Start the SQLite worker as soon as the single instance owns a valid profile.
+  // BrowserWindow, sessions and recovery dialogs still require Electron readiness.
+  const directory = app.getPath('userData')
+  const profile = storageError
+    ? Promise.reject(storageError)
+    : openProfileDatabase(join(directory, 'mylike.sqlite')).catch((error) => {
+        if (error instanceof AppError) throw new StorageUnavailableError(directory, error.message)
+        throw error
+      })
+  void Promise.all([app.whenReady(), profile])
+    .then(([, opened]) => bootstrap(opened))
     .then(() => storage.finish())
     .catch(async (error) => {
+      await app.whenReady()
       let restored = false
       try {
         restored = storage.restorePrevious()

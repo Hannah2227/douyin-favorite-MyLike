@@ -100,7 +100,7 @@ export function FavoritesPanel({
           ]}
         />
       )}
-      {progress && (
+      {!compact && progress && (
         <span className="favorites-progress" role="status">
           {(progress.status === 'running'
             ? '进行中'

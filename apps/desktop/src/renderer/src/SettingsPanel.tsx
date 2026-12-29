@@ -1,18 +1,26 @@
+import { ZoomSlider } from './useWindowZoom'
 import { useState, type ReactNode } from 'react'
-import { Settings2, Play, Keyboard, User, Database, Search, RotateCcw } from 'lucide-react'
+import {
+  Eclipse,
+  Sun,
+  Moon,
+  CircleCheck,
+  Settings2,
+  Play,
+  Keyboard,
+  User,
+  Database,
+  Search,
+  RotateCcw
+} from 'lucide-react'
+import { type Account, type Snapshot, type PlaybackPreferences } from '../../shared/contracts'
 import {
   playbackPreferencesSchema,
-  type Account,
-  type Snapshot,
-  type PlaybackPreferences
-} from '../../shared/contracts'
-import {
   appPreferencesSchema,
   shortcutKeys,
   shortcutActions,
   keyLabel,
   themeOptions,
-  type Theme,
   type AppPreferences,
   type ShortcutAction
 } from '../../shared/preferences'
@@ -31,6 +39,7 @@ type Props = {
   updatePreferences: (patch: Partial<PlaybackPreferences>) => void
   account: Account | undefined
   busy: boolean
+  cacheBusy: boolean
   notice: (message: string) => void
 }
 const groups = [
@@ -45,7 +54,7 @@ const groups = [
     id: 'playback',
     title: '播放',
     icon: Play,
-    keywords: '播放 自动 连播 失焦 暂停 滚轮 快进 后退 点赞 取消 确认 提示 本地库 移除'
+    keywords: '播放 自动 连播 失焦 暂停 滚轮 快进 后退 点赞 收藏 批量 取消 确认 提示 本地库 移除'
   },
   {
     id: 'shortcuts',
@@ -62,7 +71,7 @@ const groups = [
     id: 'storage',
     title: '数据与存储',
     icon: Database,
-    keywords: '数据 存储 备份 元数据 目录 路径 占用'
+    keywords: '数据 存储 元数据 目录 路径 占用 缓存 清理'
   }
 ] as const
 function Row({ label, description, children }: { label: string; description?: string; children: ReactNode }) {
@@ -102,6 +111,7 @@ export function SettingsPanel({
   updatePreferences,
   account,
   busy,
+  cacheBusy,
   notice
 }: Props) {
   const [search, setSearch] = useState(''),
@@ -162,18 +172,36 @@ export function SettingsPanel({
                 恢复默认
               </button>
             </div>
-            <Row label="外观主题" description="外观偏好独立于抖音账号">
-              <Select
-                label="外观主题"
-                value={snapshot?.theme ?? 'dark'}
-                options={themeOptions}
-                onChange={(value) =>
-                  void perform('切换主题', () =>
-                    call(window.mylike.invoke('theme', { theme: value as Theme }))
-                  )
-                }
-              />
-            </Row>
+            <div className="theme-previews" role="group" aria-label="外观主题">
+              {themeOptions.map(({ value, label }) => {
+                const selected = (snapshot?.theme ?? 'dark') === value
+                const Icon = value === 'light' ? Sun : value === 'classic' ? Eclipse : Moon
+                return (
+                  <button
+                    type="button"
+                    key={value}
+                    aria-pressed={selected}
+                    className={'sample sample-' + value}
+                    onClick={() => {
+                      if (!selected)
+                        void perform('切换主题', () => call(window.mylike.invoke('theme', { theme: value })))
+                    }}
+                  >
+                    <span className="mock" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    <span>
+                      <Icon size={15} />
+                      {label}
+                      {selected && <CircleCheck size={16} />}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
             <Row label="启动时打开" description="后台任务始终等待手动继续">
               <Select
                 label="启动时打开"
@@ -202,16 +230,8 @@ export function SettingsPanel({
                 }
               />
             </Row>
-            <Row label="界面缩放" description="同时调整文字和控件大小">
-              <Select
-                label="界面缩放"
-                value={String(application.zoom)}
-                onChange={(value) => updateApplication({ zoom: Number(value) as AppPreferences['zoom'] })}
-                options={[0.9, 1, 1.1, 1.25, 1.5].map((v) => ({
-                  value: String(v),
-                  label: `${Math.round(v * 100)}%`
-                }))}
-              />
+            <Row label="界面缩放" description="Ctrl + 滚轮每次调整 5%，Ctrl + 0 恢复默认">
+              <ZoomSlider zoom={application.zoom} save={(zoom) => updateApplication({ zoom })} />
             </Row>
             <Row label="记住窗口位置与大小" description="再次打开时恢复，显示器变化时保持窗口可见">
               <Toggle
@@ -276,7 +296,23 @@ export function SettingsPanel({
                 change={(confirmUnlike) => updatePreferences({ confirmUnlike })}
               />
             </Row>
-            <Row label="从本地库移除前确认">
+            {(
+              [
+                ['confirmUnfavorite', '取消单条收藏前确认'],
+                ['confirmBatchUnlike', '批量取消点赞前确认'],
+                ['confirmBatchUnfavorite', '批量取消收藏前确认'],
+                ['confirmBatchLocalRemoval', '批量移出本地文件夹前确认']
+              ] as const
+            ).map(([key, label]) => (
+              <Row key={key} label={label}>
+                <Toggle
+                  label={label}
+                  value={preferences[key]}
+                  change={(value) => updatePreferences({ [key]: value })}
+                />
+              </Row>
+            ))}
+            <Row label="从本地库移除前确认" description="仅用于播放器里移出所选文件夹">
               <Toggle
                 label="从本地库移除前确认"
                 value={preferences.confirmLocalRemoval}
@@ -304,7 +340,7 @@ export function SettingsPanel({
             <p className="settings-description">
               仅播放器中生效。PageUp / PageDown 也可切换作品，左右键在图集中翻页。 Esc
               依次退出清屏、全屏或返回；清屏不显示退出按钮，可用 Esc
-              或绑定的清屏按键退出。输入框、菜单和弹窗优先，单条点赞的确认提示可在播放偏好中调整。
+              或绑定的清屏按键退出。输入框、菜单和弹窗优先，单条与批量操作的确认提示可在播放偏好中调整。
             </p>
             {(
               Object.entries(shortcutActions) as [ShortcutAction, (typeof shortcutActions)[ShortcutAction]][]
@@ -339,7 +375,12 @@ export function SettingsPanel({
             <AccountPanel account={account} busy={busy} perform={perform} notice={notice} />
           </div>
           <div id="settings-storage" className="settings-section" hidden={!visible('storage')}>
-            <DataPanel accountId={account?.id ?? null} perform={perform} />
+            <DataPanel
+              accountId={account?.id ?? null}
+              perform={perform}
+              cacheBusy={cacheBusy}
+              notice={notice}
+            />
           </div>
           {search && !groups.some((g) => visible(g.id)) && (
             <div className="settings-no-results">

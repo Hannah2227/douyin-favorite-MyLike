@@ -1,3 +1,4 @@
+import { rateLimitMessage } from '../../shared/task-recovery'
 import { CommandError } from './api'
 
 /** A missing write reply is not an empty collection page and must never suggest replaying it. */
@@ -7,7 +8,8 @@ export function favoriteWriteMessage(error: unknown, operation: 'save' | 'create
   if (['AUTH_REQUIRED', 'LOGIN_PENDING', 'IDENTITY_MISMATCH', 'DUPLICATE_ACCOUNT'].includes(code ?? ''))
     return '请先登录正确的抖音账号，再重新读取并确认当前结果。' + confirmed
   if (code === 'VERIFICATION_REQUIRED') return '请在抖音窗口完成验证，再重新读取并确认当前结果。' + confirmed
-  if (code === 'RATE_LIMITED' || code === 'UPSTREAM_RISK_CONTROL')
+  if (code === 'RATE_LIMITED') return rateLimitMessage + '请先重新读取并确认当前结果。' + confirmed
+  if (code === 'UPSTREAM_RISK_CONTROL')
     return '抖音暂时无法完成这项操作，请稍后重新读取并确认当前结果。' + confirmed
   if (code === 'API_REJECTED') return '抖音未接受这一步操作，请重新读取并确认当前结果后再试。' + confirmed
   if (

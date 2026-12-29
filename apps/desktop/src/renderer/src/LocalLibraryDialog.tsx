@@ -1,12 +1,15 @@
+import { AnimatedCheck } from './AnimatedCheck'
+import { ActionLabel } from './ActionLabel'
 import { useEffect, useRef, useState } from 'react'
 import { FolderOpen, PlusCircle, X } from 'lucide-react'
-import type { LocalTransfer, Outputs } from '../../shared/contracts'
+import type { BatchSelection, LocalTransfer, Outputs } from '../../shared/contracts'
 import { call } from './api'
 import './favorite-dialog.css'
 
 export function LocalLibraryDialog({
   accountId,
   workIds,
+  selection,
   editFolders = false,
   transfer,
   confirmRemoval = true,
@@ -16,12 +19,13 @@ export function LocalLibraryDialog({
 }: {
   accountId: string
   workIds: string[]
+  selection?: BatchSelection
   editFolders?: boolean
   transfer?: Pick<LocalTransfer, 'mode' | 'fromFolderId'>
   confirmRemoval?: boolean
   close: () => void
   saved: (count: number, alreadyIncluded?: number) => void
-  removed?: (skipConfirmation: boolean) => void
+  removed?: (skipConfirmation: boolean, inLibrary: boolean) => void
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   const [folders, setFolders] = useState<Outputs['localFolders'] | null>(null)
@@ -29,7 +33,6 @@ export function LocalLibraryDialog({
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState('')
   const [saving, setSaving] = useState(false)
-  const [inLibrary, setInLibrary] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [skipConfirmation, setSkipConfirmation] = useState(false)
   const [error, setError] = useState('')
@@ -38,22 +41,26 @@ export function LocalLibraryDialog({
   const fromFolderId = transfer?.fromFolderId
   const action = transfer?.mode === 'move' ? '移动' : '复制'
   const title = transfer ? `${action}到文件夹` : '加入本地库'
-  const hasDestination = creating ? !!name.trim() : selected.length > 0
+  const included = folders?.filter((f) => f.included) ?? []
+  const toRemove = included.filter((f) => selected.includes(f.id))
+  const removingSelected = toRemove.length > 0
+  const addingSelected = creating || selected.length > toRemove.length
+  const hasDestination = !removingSelected && (creating ? !!name.trim() : selected.length > 0)
 
   useEffect(() => {
     ref.current?.showModal()
   }, [])
   useEffect(() => {
     let current = true
-    void Promise.all([
-      call(window.mylike.invoke('localFolders', { accountId, workId })),
-      workId ? call(window.mylike.invoke('localStatus', { accountId, workId })) : null
-    ])
-      .then(([value, status]) => {
+    void call(window.mylike.invoke('localFolders', { accountId, workId }))
+      .then((value) => {
         if (!current) return
-        setFolders(value.filter(({ id }) => id !== fromFolderId))
-        setSelected(value.filter((folder) => folder.included).map((folder) => folder.id))
-        setInLibrary(status?.inLibrary ?? false)
+        setFolders(
+          value
+            .filter(({ id }) => id !== fromFolderId)
+            .sort((a, b) => Number(b.included) - Number(a.included))
+        )
+        setSelected([])
       })
       .catch((error) => {
         if (current) setError(error.message)
@@ -70,7 +77,13 @@ export function LocalLibraryDialog({
     try {
       if (transfer) {
         const { count, added } = await call(
-          window.mylike.invoke('localTransfer', { accountId, workIds, ...transfer, toFolderId: selected[0]! })
+          window.mylike.invoke('localTransfer', {
+            accountId,
+            workIds,
+            selection,
+            ...transfer,
+            toFolderId: selected[0]!
+          })
         )
         saved(count, count - added)
         return
@@ -79,9 +92,9 @@ export function LocalLibraryDialog({
         window.mylike.invoke('localAdd', {
           accountId,
           workIds,
+          selection,
           folderIds: selected,
-          newFolder: creating ? name.trim() : undefined,
-          editFolders
+          newFolder: creating ? name.trim() : undefined
         })
       )
       saved(result.count)
@@ -92,12 +105,18 @@ export function LocalLibraryDialog({
   }
 
   async function remove() {
-    if (!workId || !removed || saving) return
+    if (!workId || !removed || saving || !removingSelected || addingSelected) return
     setSaving(true)
     setError('')
     try {
-      await call(window.mylike.invoke('localRemove', { accountId, workIds: [workId] }))
-      removed(skipConfirmation)
+      const result = await call(
+        window.mylike.invoke('localRemove', {
+          accountId,
+          workIds: [workId],
+          folderIds: toRemove.map((f) => f.id)
+        })
+      )
+      removed(skipConfirmation, !!result.inLibrary)
     } catch (error) {
       setError((error as Error).message)
       setSaving(false)
@@ -114,7 +133,7 @@ export function LocalLibraryDialog({
     <dialog
       ref={ref}
       className={`favorite-dialog local-library-dialog${editFolders ? '' : ' local-library-batch'}`}
-      aria-label={removing ? '从本地库移除' : title}
+      aria-label={removing ? '移出所选文件夹' : title}
       onCancel={(event) => {
         event.preventDefault()
         if (saving) return
@@ -125,12 +144,16 @@ export function LocalLibraryDialog({
       {removing ? (
         <>
           <header className="favorite-dialog-heading">
-            <h2>从本地库移除</h2>
+            <h2>移出所选文件夹</h2>
           </header>
-          <p className="local-folder-message">将从本地库及相关文件夹移除此作品。此操作仅在本机生效。</p>
+          <p className="local-folder-message">
+            将从{toRemove.map((f) => '「' + f.title + '」').join('、')}移出此作品。
+            {toRemove.length === included.length
+              ? '移出后，作品将不再保留在本地库。'
+              : '其他文件夹的归属会保留。'}
+          </p>
           <label className="confirmation-option">
-            <input
-              type="checkbox"
+            <AnimatedCheck
               checked={skipConfirmation}
               disabled={saving}
               onChange={(event) => setSkipConfirmation(event.target.checked)}
@@ -147,7 +170,7 @@ export function LocalLibraryDialog({
               取消
             </button>
             <button type="button" className="danger-button" disabled={saving} onClick={() => void remove()}>
-              {saving ? '正在移除…' : '确认移除'}
+              <ActionLabel>{saving ? '正在移除…' : '确认移除'}</ActionLabel>
             </button>
           </div>
         </>
@@ -159,12 +182,12 @@ export function LocalLibraryDialog({
           }}
         >
           <header className="favorite-dialog-heading">
-            <h2>{editFolders ? title : `${title} · ${workIds.length} 条`}</h2>
+            <h2>{editFolders ? title : `${title} · ${selection?.count ?? workIds.length} 条`}</h2>
             {!transfer && (
               <button
                 type="button"
                 className="favorite-create-trigger"
-                disabled={!folders || saving}
+                disabled={!folders || saving || removingSelected}
                 onClick={() => setCreating((value) => !value)}
               >
                 <PlusCircle size={16} />
@@ -195,6 +218,9 @@ export function LocalLibraryDialog({
               />
             </div>
           )}
+          {included.length > 0 && (
+            <p className="local-folder-hint">勾选已加入的文件夹可移出，勾选其他文件夹可加入。</p>
+          )}
           {folders ? (
             <div className="favorite-folder-list" aria-label="本地文件夹">
               {folders.length === 0 && !creating && (
@@ -209,15 +235,16 @@ export function LocalLibraryDialog({
                   </span>
                   <span className="favorite-folder-name">
                     <span title={folder.title}>{folder.title}</span>
+                    {folder.included && <small className="local-included">已加入</small>}
                     <small className="local-folder-count">{folder.count} 条</small>
                   </span>
-                  <input
+                  <AnimatedCheck
                     type={transfer ? 'radio' : 'checkbox'}
                     name={transfer ? 'destination' : undefined}
                     aria-label={folder.title}
-                    aria-description={`${folder.count} 条作品`}
+                    aria-description={`${folder.count} 条作品${folder.included ? '，已加入' : ''}`}
                     checked={selected.includes(folder.id)}
-                    disabled={saving}
+                    disabled={saving || (folder.included ? addingSelected : removingSelected)}
                     onChange={(event) => {
                       if (transfer) {
                         setSelected([folder.id])
@@ -241,11 +268,11 @@ export function LocalLibraryDialog({
             </p>
           )}
           <div className="panel-actions">
-            {inLibrary && removed && (
+            {included.length > 0 && removed && (
               <button
                 className="danger-button local-remove-work"
                 type="button"
-                disabled={saving}
+                disabled={saving || !removingSelected || addingSelected}
                 onClick={() => {
                   if (confirmRemoval) {
                     setError('')
@@ -253,7 +280,7 @@ export function LocalLibraryDialog({
                   } else void remove()
                 }}
               >
-                从本地库移除
+                <ActionLabel>移出所选夹</ActionLabel>
               </button>
             )}
             {error && (!folders || transfer) && (
@@ -269,7 +296,9 @@ export function LocalLibraryDialog({
               </button>
             )}
             <button className="primary" type="submit" disabled={!folders || saving || !hasDestination}>
-              {transfer ? (saving ? `正在${action}…` : `确认${action}`) : saving ? '正在保存…' : '保存'}
+              <ActionLabel>
+                {transfer ? (saving ? `正在${action}…` : `确认${action}`) : saving ? '正在保存…' : '保存'}
+              </ActionLabel>
             </button>
           </div>
         </form>

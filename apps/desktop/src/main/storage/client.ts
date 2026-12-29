@@ -9,7 +9,7 @@ export class Database {
   private failed = false
   private readonly pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>()
   readonly ready: Promise<void>
-  constructor(file: string) {
+  constructor(readonly file: string) {
     this.worker = new Worker(join(__dirname, 'database-worker.cjs'), { workerData: { file } })
     this.ready = new Promise((resolve, reject) => {
       this.worker.on('message', (message) => {

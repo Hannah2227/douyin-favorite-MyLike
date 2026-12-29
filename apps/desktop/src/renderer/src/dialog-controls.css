@@ -1,0 +1,166 @@
+:is(dialog, form.modal) button:has(> .action-label) {
+  border: 0;
+  border-radius: 2rem;
+  color: white;
+  background: #e93969;
+  min-width: 94px;
+  min-height: 40px;
+  padding: 0 19px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+dialog .panel-actions button.danger-button:has(.action-label) {
+  background: #cf3047;
+  color: #fff;
+}
+dialog .panel-actions button.local-remove-work:has(.action-label) {
+  min-width: 0;
+  padding: 0 6px;
+  background: transparent;
+  color: #ff6883;
+  box-shadow: none;
+}
+dialog .panel-actions button:not(:has(.action-label)) {
+  border-radius: 20px;
+  padding: 0 17px;
+  min-height: 38px;
+  color: var(--muted);
+  background: transparent;
+}
+dialog .panel-actions button:not(:has(.action-label)):enabled:hover {
+  background: var(--surface2);
+  color: var(--text);
+}
+.action-label {
+  display: grid;
+  pointer-events: none;
+}
+.animated-check {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  vertical-align: middle;
+  color: var(--muted);
+}
+.animated-check > input:is([type='checkbox'], [type='radio']) {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.animated-check > input:disabled {
+  cursor: default;
+}
+.animated-check svg {
+  pointer-events: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+.animated-check input:focus-visible + svg {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+  border-radius: 3px;
+}
+.animated-check input:is(:checked, :enabled:hover) + svg {
+  color: var(--accent);
+}
+.animated-check path {
+  stroke-dasharray: 60;
+  stroke-dashoffset: 0;
+}
+.animated-check polyline {
+  stroke-dasharray: 22;
+  stroke-dashoffset: 66;
+}
+.animated-check :checked + svg path {
+  stroke-dashoffset: 60;
+}
+.animated-check :checked + svg polyline {
+  stroke-dashoffset: 42;
+}
+.animated-check .radio-dot {
+  opacity: 0;
+  fill: currentColor;
+}
+.animated-check :checked + svg .radio-dot {
+  opacity: 1;
+}
+.animated-check:has(:disabled) {
+  opacity: 0.6;
+}
+dialog .confirmation-option {
+  display: flex;
+  align-items: center;
+  margin-top: 16px;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--text);
+  width: fit-content;
+}
+dialog.modal.confirm-dialog:has(.remote-summary) {
+  width: min(430px, calc(100vw - 32px));
+  padding: 25px;
+}
+.remote-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: 14px;
+  padding: 14px;
+  background: var(--surface2);
+  margin: 18px 0 14px;
+}
+.remote-summary > svg {
+  color: var(--accent);
+  flex: none;
+}
+.remote-summary div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.remote-summary small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+.remote-summary b {
+  font-size: 13px;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--accent);
+}
+.modal .remote-note {
+  font-size: 13px;
+  line-height: 1.7;
+}
+.modal .remote-note + .remote-note {
+  margin-top: 6px;
+}
+.modal .remote-limit {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 12px;
+}
+.modal:has(.remote-summary) .panel-actions {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+  margin-top: 20px;
+}

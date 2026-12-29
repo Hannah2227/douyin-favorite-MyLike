@@ -1,3 +1,4 @@
+import { integrity } from '../helpers/storage-fixtures'
 import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -135,7 +136,7 @@ it('only reads on open, then confirms remote collection and multiple folders loc
     overlap: 1
   })
   expect(store.call('favoriteFolders', { accountId: 'a' }).map((folder) => folder.localCount)).toEqual([1, 1])
-  expect(store.call('checkDatabase', {})).toMatchObject({ ok: true })
+  expect(integrity(store)).toMatchObject({ ok: true })
 })
 
 it('blocks a conflicting collect editor until an unknown uncollect has been verified', async () => {

@@ -11,28 +11,27 @@ import {
 } from './preferences'
 export { playbackPreferencesSchema, shortcutKeys } from './preferences'
 
-export const MAX_BATCH_SIZE = 100
-export const MIN_LIBRARY_YEAR = 2000
-export const MAX_LIBRARY_YEAR = 2200
-export const idSchema = z.string().uuid()
-export const workIdSchema = z.string().regex(/^\d{1,30}$/)
+import {
+  MAX_BATCH_SIZE,
+  MIN_LIBRARY_YEAR,
+  MAX_LIBRARY_YEAR,
+  idSchema,
+  workIdSchema,
+  filterSchema
+} from './library-schema'
+export { MAX_BATCH_SIZE, MIN_LIBRARY_YEAR, MAX_LIBRARY_YEAR, idSchema, workIdSchema, filterSchema }
 export type MobileLibrarySource = 'likes' | 'favorites'
-export const filterSchema = z.object({
-  accountId: idSchema,
-  search: z.string().max(200).default(''),
-  pastPublicationBeforeYear: z.number().int().min(MIN_LIBRARY_YEAR).max(MAX_LIBRARY_YEAR).optional(),
-  author: z.string().min(1).max(500).optional(),
-  mediaType: z.enum(['all', 'video', 'gallery']).default('all'),
-  year: z
-    .union([z.number().int().min(MIN_LIBRARY_YEAR).max(MAX_LIBRARY_YEAR), z.literal('unknown')])
-    .nullable()
-    .default(null),
-  month: z.number().int().min(1).max(12).nullable().default(null),
-  sort: z.enum(['published', 'collected', 'liked']).default('published'),
-  source: z.enum(['likes', 'favorites', 'all', 'local']).optional(),
-  folderId: workIdSchema.nullable().optional()
+const batchSchema = z.object({
+  token: idSchema,
+  excludeIds: z.array(workIdSchema),
+  count: z.number().int().positive()
 })
+export type BatchSelection = z.infer<typeof batchSchema>
+const targets = { workIds: z.array(workIdSchema), selection: batchSchema.optional() }
+const validTargets = ({ workIds, selection }: { workIds: string[]; selection?: BatchSelection }) =>
+  selection ? workIds.length === 0 : workIds.length > 0
 export const querySchema = filterSchema.extend({
+  selectionToken: idSchema.optional(),
   offset: z.number().int().min(0).max(1_000_000).default(0),
   limit: z.number().int().min(1).max(120).default(60)
 })
@@ -47,12 +46,17 @@ export const playbackPositionSchema = z.object({
   musicSeconds: z.number().finite().min(0).max(86400)
 })
 const queueSourceSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('selection'),
+    source: z.enum(['likes', 'favorites', 'local']),
+    selection: batchSchema
+  }),
   z.object({ type: z.literal('filter'), filter: filterSchema.omit({ accountId: true }) }),
   z.object({
     type: z.literal('ids'),
     source: z.enum(['likes', 'favorites', 'local']).optional(),
-    ids: z.array(workIdSchema).min(1).max(100000),
-    sort: z.enum(['published', 'collected', 'liked']).default('published')
+    ids: z.array(workIdSchema).min(1),
+    sort: z.enum(['published', 'collected', 'liked', 'watched']).default('published')
   })
 ])
 const publicationMonthSchema = z
@@ -61,7 +65,11 @@ const publicationMonthSchema = z
   .min(MIN_LIBRARY_YEAR * 100 + 1)
   .max(MAX_LIBRARY_YEAR * 100 + 12)
   .refine((value) => value % 100 >= 1 && value % 100 <= 12)
-const queueScopeSchema = z.object({ accountId: idSchema, source: queueSourceSchema })
+const queueScopeSchema = z.object({
+  accountId: idSchema,
+  source: queueSourceSchema,
+  excludeWatched: z.boolean().optional()
+})
 
 export const commands = {
   snapshot: z.object({}),
@@ -79,15 +87,12 @@ export const commands = {
   removeAccount: z.object({ accountId: idSchema }),
   login: z.object({ accountId: idSchema }),
   probe: z.object({ accountId: idSchema }),
-  releaseEngine: z.object({}),
-  collectPage: z.object({ accountId: idSchema, continue: z.boolean() }),
   collectionStart: z.object({
     accountId: idSchema,
     mode: z.enum(['update', 'incremental', 'recheck', 'like-order'])
   }),
   runtimeEvents: z.object({ accountId: idSchema }),
   favoritesStart: z.object({ accountId: idSchema, mode: z.enum(['sync', 'update']).optional() }),
-  favoritesProbe: z.object({ accountId: idSchema }),
   favoritesControl: z.object({
     accountId: idSchema,
     taskId: idSchema,
@@ -120,10 +125,9 @@ export const commands = {
   stopRequest: z.object({}),
   query: querySchema,
   libraryOverview: z.object({ accountId: idSchema }),
-  matchingIds: filterSchema.extend({
-    excludeIds: z.array(workIdSchema).optional(),
-    selectedIds: z.array(workIdSchema).optional()
-  }),
+  selectionStart: filterSchema.extend({ total: z.number().int().nonnegative() }),
+  selectionEnd: z.object({ accountId: idSchema, token: idSchema }),
+  matchingIds: filterSchema.extend(targets).refine(validTargets),
   localFolders: z.object({ accountId: idSchema, workId: workIdSchema.optional() }),
   localStatus: z.object({ accountId: idSchema, workId: workIdSchema }),
   localFolderChange: z.discriminatedUnion('action', [
@@ -136,26 +140,33 @@ export const commands = {
     }),
     z.object({ accountId: idSchema, action: z.literal('delete'), folderId: workIdSchema })
   ]),
-  localAdd: z.object({
-    accountId: idSchema,
-    workIds: z.array(workIdSchema).min(1),
-    folderIds: z.array(workIdSchema),
-    newFolder: z.string().trim().max(40).optional(),
-    editFolders: z.boolean().optional()
-  }),
-  localTransfer: z.object({
-    accountId: idSchema,
-    mode: z.enum(['move', 'copy']),
-    fromFolderId: workIdSchema,
-    toFolderId: workIdSchema,
-    workIds: z.array(workIdSchema).min(1)
-  }),
-  localRemove: z.object({
-    accountId: idSchema,
-    workIds: z.array(workIdSchema).min(1),
-    folderId: workIdSchema.nullable().optional()
-  }),
-  deleteLocal: z.object({ accountId: idSchema, workIds: z.array(workIdSchema).min(1).max(100000) }),
+  localAdd: z
+    .object({
+      accountId: idSchema,
+      ...targets,
+      folderIds: z.array(workIdSchema),
+      newFolder: z.string().trim().max(40).optional(),
+      editFolders: z.boolean().optional()
+    })
+    .refine(validTargets),
+  localTransfer: z
+    .object({
+      accountId: idSchema,
+      mode: z.enum(['move', 'copy']),
+      fromFolderId: workIdSchema,
+      toFolderId: workIdSchema,
+      ...targets
+    })
+    .refine(validTargets),
+  localRemove: z
+    .object({
+      accountId: idSchema,
+      ...targets,
+      folderId: workIdSchema.nullable().optional(),
+      folderIds: z.array(workIdSchema).min(1).optional()
+    })
+    .refine(validTargets)
+    .refine((v) => !v.folderIds || (!v.folderId && !v.selection && v.workIds.length === 1)),
   unlikeStart: z.object({
     accountId: idSchema,
     workIds: z.array(workIdSchema).min(1).max(MAX_BATCH_SIZE),
@@ -175,8 +186,16 @@ export const commands = {
   unlikeVerify: z.object({ accountId: idSchema, taskId: idSchema, workId: workIdSchema }),
   queueMonths: queueScopeSchema,
   queueCreate: queueScopeSchema.extend({
+    replace: z
+      .object({
+        queueId: idSchema,
+        revision: z.number().int().nonnegative(),
+        updatedAt: z.number().int().nonnegative()
+      })
+      .optional(),
     mode: z.enum(['sequence', 'shuffle']),
     startWorkId: workIdSchema.optional(),
+    startIndex: z.number().int().min(0).optional(),
     monthRange: z
       .object({ from: publicationMonthSchema, to: publicationMonthSchema })
       .refine(({ from, to }) => from <= to)
@@ -186,33 +205,32 @@ export const commands = {
   queueMove: z.object({
     accountId: idSchema,
     queueId: idSchema,
-    target: z.union([z.enum(['next', 'previous']), z.number().int().min(0).max(99999)])
+    target: z.union([z.enum(['next', 'previous']), z.number().int().min(0)])
   }),
   queueProgress: playbackScopeSchema.extend({
     position: playbackPositionSchema,
     sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
   }),
   queueEnd: playbackScopeSchema.extend({ advance: z.boolean(), position: playbackPositionSchema }),
+  queueWatched: playbackScopeSchema.extend({ workId: workIdSchema }),
   queueReplay: playbackScopeSchema,
   queueDismiss: playbackScopeSchema,
   cancelMedia: playbackScopeSchema,
   queueItems: z.object({
     accountId: idSchema,
     queueId: idSchema,
-    offset: z.number().int().min(0).max(100000),
+    offset: z.number().int().min(0),
     limit: z.number().int().min(1).max(100).default(50)
   }),
   playbackPreferences: z.object({ preferences: playbackPreferencesSchema }),
   appPreferences: z.object({ preferences: appPreferencesPatchSchema }),
-  checkDatabase: z.object({}),
   copyDiagnostics: z.object({}),
+  openWorkLink: z.object({ workId: workIdSchema }),
   copyWorkLink: z.object({ workId: workIdSchema }),
   openReleases: z.object({}),
-  backup: z.object({}),
   dataInfo: z.object({ accountId: idSchema.nullable() }),
-  openDataFolder: z.object({ target: z.enum(['data', 'backups']) }),
   moveDataFolder: z.object({}),
-  clearCache: z.object({ accountId: idSchema }),
+  clearCache: z.strictObject({}),
   media: z.object({
     accountId: idSchema,
     workId: workIdSchema,
@@ -238,11 +256,13 @@ export type PlaybackPosition = z.infer<typeof playbackPositionSchema>
 export type PlaybackScope = z.infer<typeof playbackScopeSchema>
 export type QueueCreate = z.infer<typeof commands.queueCreate>
 export interface QueueMonths {
+  condition: string
   total: number
   months: { key: number; count: number }[]
 }
 export interface QueueState extends PlaybackScope {
   source?: 'likes' | 'favorites' | 'all' | 'local'
+  trackWatched?: boolean
   mode: 'sequence' | 'shuffle'
   index: number
   total: number
@@ -251,6 +271,21 @@ export interface QueueState extends PlaybackScope {
   work: Work
   next: Work | null
 }
+export type ResumePoint = PlaybackScope & {
+  mode: QueueState['mode']
+  slot: number | null
+  condition: string | null
+  updatedAt: number
+  slide: number
+  mediaType: Work['mediaType']
+  title: string
+  author: string
+  coverUrl: string | null
+  index: number
+  total: number
+  seconds: number
+}
+export type ResumePoints = Partial<Record<NonNullable<QueueState['source']>, ResumePoint[]>>
 export interface Account {
   id: string
   name: string
@@ -370,8 +405,14 @@ export interface Snapshot {
   collection: CollectionTask | null
   collectionActivity: 'requesting' | 'waiting' | 'recycling' | 'confirming' | 'cooling' | 'probing' | null
   unlike: UnlikeTask | null
+  unlikeUnknown: number
   libraryRevision: number
   playback: QueueState | null
+  resumePoints: ResumePoints
+  watchedRevision: number
+  excludeWatched: boolean
+  watchedFolderId: string | null
+  watchedTitle: string | null
   playbackPreferences: PlaybackPreferences
   appPreferences: AppPreferences
   version: string
@@ -394,8 +435,6 @@ export interface DataInfo {
   folder: string
   warning?: string
   metadataBytes: number
-  backupsBytes: number
-  backupsCount: number
 }
 export type CommentMediaSource = { url: string; type: 'image' | 'video' }
 export interface WorkComment {
@@ -450,14 +489,13 @@ export interface FavoritesTask {
   updatedAt: number
 }
 export interface Outputs {
-  exportMobileLibrary: { count: number; filePath: string } | null
+  exportMobileLibrary: { count: number; filePath: string; bytes: number } | null
   appPreferences: AppPreferences
-  checkDatabase: { ok: boolean; checkedAt: number; issues: number }
   copyDiagnostics: null
+  openWorkLink: null
   copyWorkLink: null
   openReleases: null
   favoritesStart: FavoritesTask
-  favoritesProbe: { stage: string; count: number; skipped: number; hasMore: boolean }
   favoritesControl: FavoritesTask
   favoriteFolders: FavoriteFolder[]
   favoriteStatus: { collected: boolean }
@@ -475,27 +513,27 @@ export interface Outputs {
   removeAccount: null
   login: null
   probe: Account
-  releaseEngine: null
-  collectPage: PageResult
   runtimeEvents: RuntimeEvent[]
   collectionStart: CollectionTask
   collectionControl: CollectionTask
   stopRequest: null
   query: LibraryPage
   libraryOverview: LibraryOverview
+  selectionStart: string
+  selectionEnd: null
   matchingIds: string[]
-  localFolders: { id: string; title: string; count: number; included: boolean }[]
+  localFolders: { id: string; title: string; count: number; included: boolean; watched?: boolean }[]
   localStatus: { inLibrary: boolean }
   localFolderChange: null
   localAdd: { count: number }
   localTransfer: { count: number; added: number }
-  localRemove: { removed: number }
-  deleteLocal: { removed: number }
+  localRemove: { removed: number; inLibrary?: boolean }
   unlikeStart: UnlikeTask
   unlikeControl: UnlikeTask
   unlikeItems: { items: UnlikeItem[]; total: number }
   unlikeHistory: UnlikeTask[]
   unlikeVerify: UnlikeTask
+  queueWatched: boolean
   queueCreate: QueueState
   queueMonths: QueueMonths
   queueResume: QueueState
@@ -507,9 +545,7 @@ export interface Outputs {
   cancelMedia: null
   queueItems: { items: { index: number; work: Work }[]; total: number }
   playbackPreferences: PlaybackPreferences
-  backup: { fileName: string }
   dataInfo: DataInfo
-  openDataFolder: null
   moveDataFolder: null
   clearCache: null
   media: Media
@@ -521,8 +557,16 @@ export interface Outputs {
 }
 export type Result<T> =
   { ok: true; data: T } | { ok: false; error: { code: string; message: string; retryAt?: number } }
+export type SmallAction =
+  'dragStart' | 'dragMove' | 'dragEnd' | 'showControls' | 'hideControls' | 'enter' | 'leave' | 'pin' | 'unpin'
+export type SmallState = { active: boolean; pinned: boolean }
 export interface DesktopAPI {
+  smallWindow(action: SmallAction): Promise<Result<SmallState>>
+  onSmallChanged(callback: (value: SmallState) => void): () => void
   invoke<K extends Command>(command: K, input: z.input<(typeof commands)[K]>): Promise<Result<Outputs[K]>>
+  onCoverChanged(
+    callback: (cover: { accountId: string; workId: string; coverUrl: string }) => void
+  ): () => void
   onChanged(callback: () => void): () => void
   onBeforeQuit(callback: () => Promise<void>): () => void
 }

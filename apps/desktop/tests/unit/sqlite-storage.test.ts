@@ -1,3 +1,4 @@
+import { removeLikes } from '../helpers/storage-fixtures'
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -58,9 +59,38 @@ const failure = (errcode: number) =>
     code: 'ERR_SQLITE_ERROR',
     errcode
   })
+it('reuses page counts and years and invalidates them when membership or the filter changes', () => {
+  const { store, db } = setup()
+  const spy = vi.spyOn(db, 'prepare')
+  const calls = (prefix: string) => spy.mock.calls.filter(([sql]) => sql.startsWith(prefix)).length
+  expect(store.call('query', { ...query, limit: 1 }).total).toBe(3)
+  expect(store.call('query', { ...query, offset: 1, limit: 1 }).items[0]?.id).toBe('2024')
+  expect(calls('SELECT count(*) AS n FROM account_items')).toBe(1)
+  expect(calls('SELECT DISTINCT')).toBe(1)
+  expect(store.call('query', { ...query, search: '2024' }).total).toBe(1)
+  expect(calls('SELECT DISTINCT')).toBe(1)
+  removeLikes(store, ['2024'])
+  expect(store.call('query', { ...query, search: '2024' })).toMatchObject({ total: 0, years: [2025, 2021] })
+  expect(store.call('query', { ...query, accountId: 'b' })).toMatchObject({ total: 0, years: [] })
+  expect(store.call('query', { ...query, source: 'favorites' })).toMatchObject({ total: 0, years: [] })
+})
+it('checks active account and collection size independently of the dashboard', () => {
+  const { store } = setup()
+  expect(store.call('activeAccount', undefined)?.id).toBe('a')
+  store.call('setting', { key: 'activeAccount', value: 'b' })
+  expect(store.call('activeAccount', undefined)?.id).toBe('b')
+  store.call('setting', { key: 'activeAccount', value: 'missing' })
+  expect(store.call('activeAccount', undefined)?.id).toBe('a')
+  const work = store.call('query', query).items[0]!
+  store.call('favoriteConfirm', { accountId: 'a', remoteId: 'remote-a', work })
+  expect(store.call('favoriteCount', { accountId: 'a' })).toBe(1)
+  expect(store.call('favoriteCount', { accountId: 'b' })).toBe(0)
+})
 it('retains published-year order and account boundaries when year discovery temporarily fails, then recovers', () => {
   const { store, db } = setup()
   expect(store.call('query', query).years).toEqual([2025, 2024, 2021])
+  // Evict the warm years so that the simulated I/O failure reaches SQLite.
+  store.call('query', { ...query, accountId: 'b' })
   vi.spyOn(console, 'error').mockImplementation(() => {})
   const prepare = db.prepare.bind(db)
   const broken = vi.spyOn(db, 'prepare').mockImplementation((sql) => {

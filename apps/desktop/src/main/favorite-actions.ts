@@ -1,3 +1,4 @@
+import { COLLECTION_PAGE_SIZE } from './collection-policy'
 import { randomUUID } from 'node:crypto'
 import type { Account, FavoriteEditor, FavoriteFolder, PlaybackScope } from '../shared/contracts'
 import type { Database } from './storage/client'
@@ -54,7 +55,7 @@ export class FavoriteActions {
     for (let page = 0; page < 100; page++) {
       check()
       const data = parseFavoriteFolders(
-        await this.engine.request(accountId, 'folders', { cursor, count: '20' })
+        await this.engine.request(accountId, 'folders', { cursor, count: COLLECTION_PAGE_SIZE })
       )
       check()
       for (const folder of data.folders)
@@ -98,13 +99,13 @@ export class FavoriteActions {
         expires: Date.now() + 10 * 60_000,
         folders
       })
-      const overview = await this.db.call('libraryOverview', { accountId: scope.accountId })
+      const localCount = await this.db.call('favoriteCount', { accountId: scope.accountId })
       return {
         token,
         accountId: scope.accountId,
         workId: scope.workId,
         collected: state.collected,
-        localCount: overview.favorites,
+        localCount,
         folders
       }
     })

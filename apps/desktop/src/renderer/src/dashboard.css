@@ -2,45 +2,95 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 0 24px 28px;
-  scrollbar-gutter: stable;
+  padding: 0 var(--gutter) var(--gutter);
   container: dashboard / inline-size;
 }
+.dashboard-hero,
+.dashboard-welcome {
+  --edge: #201f42;
+  --art: url('../../../assets/horizon.svg');
+  color: white;
+  background:
+    linear-gradient(
+      90deg,
+      var(--edge),
+      color-mix(in srgb, var(--edge) 94%, transparent) 23%,
+      color-mix(in srgb, var(--edge) 72%, transparent) 39%,
+      transparent 67%
+    ),
+    var(--art) center / 100% 100%,
+    var(--edge);
+  border-radius: 24px;
+  min-height: clamp(148px, 22vh, 270px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  flex-direction: column;
+  padding: 24px clamp(23px, 3vw, 50px);
+  gap: 22px;
+  margin-bottom: var(--section-gap);
+}
+:root[data-theme='light'] :is(.dashboard-hero, .dashboard-welcome) {
+  --edge: #fff0e8;
+  --art: url('../../../assets/horizon.svg#day');
+  color: #33233e;
+}
+:root[data-motion='reduce'] :is(.dashboard-hero, .dashboard-welcome) {
+  --art: url('../../../assets/horizon.svg#still-night');
+}
+:root[data-motion='reduce'][data-theme='light'] :is(.dashboard-hero, .dashboard-welcome) {
+  --art: url('../../../assets/horizon.svg#still-day');
+}
+.dashboard-hero-identity {
+  max-width: 63%;
+}
+.dashboard-hero h2,
+.dashboard-welcome h2 {
+  font-weight: 700;
+  font-size: clamp(22px, 2.2vw, 36px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .dashboard-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  grid-area: metrics;
-  min-width: 0;
-}
-.overview-metric {
-  padding: 0 14px;
-  min-width: 0;
-}
-.overview-metric + .overview-metric {
-  border-left: 1px solid var(--line);
+  display: flex;
+  align-items: flex-end;
+  column-gap: clamp(20px, 3.4cqw, 60px);
+  row-gap: 15px;
+  flex-wrap: wrap;
+  max-width: 65%;
 }
 .overview-metric > span {
   display: flex;
+  gap: 6px;
   align-items: center;
-  gap: 7px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.overview-metric:first-child svg {
-  color: var(--accent);
+  font-size: 13px;
+  opacity: 0.9;
 }
 .overview-metric strong {
   display: block;
-  margin-top: 9px;
-  font-size: 26px;
-  line-height: 1;
-  font-weight: 600;
-  letter-spacing: -1px;
-  font-variant-numeric: tabular-nums;
+  margin-top: 5px;
+  font-size: clamp(21px, 2.3vw, 36px);
+  font-weight: 700;
+  line-height: 1.18;
+  letter-spacing: -0.7px;
 }
 .overview-metric:last-child strong {
-  font-size: 22px;
-  white-space: nowrap;
+  font-size: clamp(18px, 1.9vw, 30px);
+}
+.dashboard-welcome {
+  min-height: clamp(240px, 32vh, 380px);
+  gap: 15px;
+}
+.welcome-mark {
+  display: none;
+}
+.dashboard-welcome button {
+  gap: 6px;
+  padding: 11px 21px;
+}
+.dashboard-welcome p {
+  font-size: 14px;
 }
 .dashboard-section-title {
   display: flex;
@@ -62,37 +112,7 @@
   font-size: 12px;
   color: var(--muted);
 }
-.dashboard-welcome {
-  margin-top: 30px;
-  padding: 48px 24px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 18px;
-  text-align: center;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  background: radial-gradient(ellipse at top, var(--soft), transparent 70%), var(--surface);
-}
-.welcome-mark {
-  display: grid;
-  place-items: center;
-  width: 66px;
-  height: 66px;
-  color: var(--accent);
-  background: var(--soft);
-  border-radius: 20px;
-}
-.dashboard-welcome h2 {
-  font-size: 22px;
-}
-.dashboard-welcome p {
-  color: var(--muted);
-  font-size: 12px;
-}
-.dashboard-welcome button {
-  margin-top: 5px;
-}
+
 .overview-error {
   display: flex;
   align-items: center;
@@ -105,26 +125,112 @@
 .overview-error button {
   font-size: 11px;
 }
-@container dashboard (max-width: 720px) {
-  .dashboard-metrics {
-    border-top: 1px solid var(--line);
-    padding-top: 13px;
-  }
-  .overview-metric:first-child {
-    padding-left: 0;
+
+.dashboard-chart-card {
+  margin-bottom: var(--section-gap);
+  padding: var(--section-gap) var(--card-pad);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--surface);
+  min-width: 0;
+}
+.dashboard-chart-card .dashboard-section-title {
+  margin-bottom: var(--section-gap);
+  gap: var(--control-gap);
+}
+.dashboard-section-title h2 {
+  font-weight: 650;
+  font-size: 18px;
+  white-space: nowrap;
+}
+.dashboard-chart-card .dashboard-section-title > span,
+.year-span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.dashboard-section-title > .chart-pagination {
+  margin-left: auto;
+}
+.dashboard-chart-card .activity-switch {
+  border-radius: 20px;
+  background: var(--surface2);
+  padding: 3px;
+}
+.dashboard-chart-card .activity-switch button {
+  border-radius: 18px;
+  font-size: 12px;
+  padding: 5px 14px;
+}
+
+.activity-card .dashboard-section-title {
+  flex-wrap: wrap;
+  row-gap: 10px;
+}
+.activity-actions,
+.activity-switch {
+  display: flex;
+  align-items: center;
+}
+.activity-actions {
+  margin-left: auto;
+  gap: 12px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+.activity-switch {
+  --tab-count: 2;
+}
+.activity-switch button {
+  border: 0;
+  color: var(--muted);
+}
+.activity-switch button[aria-pressed='true'] {
+  color: var(--accent);
+  font-weight: 600;
+}
+.activity-actions :is(.chart-pagination, .year-span) {
+  min-width: 124px;
+  display: flex;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+@container dashboard (max-width:450px) {
+  .activity-actions {
+    width: 100%;
+    justify-content: space-between;
   }
 }
-@container dashboard (max-width: 390px) {
+@container dashboard (max-width:790px) {
+  .dashboard-hero,
+  .dashboard-welcome {
+    background-size:
+      100% 100%,
+      119% 100%;
+    background-position:
+      left center,
+      64% center;
+    gap: 14px;
+  }
   .dashboard-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    row-gap: 11px;
+    max-width: 80%;
+    column-gap: 18px;
   }
-  .overview-metric:nth-child(3) {
-    padding-left: 0;
-    border-left: 0;
+  .dashboard-section-title > span {
+    display: none;
   }
-  .overview-metric:nth-child(n + 3) {
-    border-top: 1px solid var(--line);
-    padding-top: 10px;
+}
+@container dashboard (max-width:600px) {
+  .dashboard-metrics {
+    max-width: 62%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .dashboard-hero {
+    background-size:
+      100% 100%,
+      145% 100%;
+    background-position:
+      left center,
+      65% center;
   }
 }

@@ -26,11 +26,13 @@ it('shows a concrete manual retry action while a matching operation is waiting a
   )
   expect(waiting).toMatchObject({ action: 'retry', waitingSeconds: 30, canStop: true })
   expect(waiting.actionLabel).toContain('30 秒')
+  expect(waiting.message).toContain('等一两天')
   const elapsed = taskPresentation(
     { ...task, errorCode: 'RATE_LIMITED' },
     { ...options, now: now + 30_000, recovery: [gate('likes')] }
   )
   expect(elapsed).toMatchObject({ action: 'retry', actionLabel: '重试', waitingSeconds: 0 })
+  expect(elapsed.message).toContain('等一两天')
   expect(elapsed.message).not.toMatch(/已恢复|自动继续/)
 })
 

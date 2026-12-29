@@ -1,3 +1,4 @@
+import { MAX_PAGE_REQUESTS } from '../collection-policy'
 import type { DatabaseSync } from 'node:sqlite'
 import type { FavoritesTask, FavoriteFolder, Work } from '../../shared/contracts'
 import { AppError } from '../errors'
@@ -33,7 +34,6 @@ export type FavoritesPage = {
   incomplete?: boolean
   checkpointCursor?: string
   traversedCursors?: string[]
-  resumePausedAt?: number
 }
 export class FavoritesStore {
   private readonly state: FavoriteState
@@ -53,14 +53,21 @@ export class FavoritesStore {
           "SELECT count(*) AS foldersTotal,coalesce(sum(completed),0) AS foldersDone FROM saved_update_jobs WHERE taskId=? AND folderId<>''"
         )
         .get(row.id!)!
+      const issues = this.db
+        .prepare(
+          'SELECT m.folderId,coalesce(f.title,m.folderId) AS title,m.reason,m.errorCode FROM saved_update_job_meta m LEFT JOIN saved_folders f ON f.accountId=? AND f.id=m.folderId WHERE m.taskId=? AND m.errorCode IS NOT NULL'
+        )
+        .all(accountId, row.id!)
       return {
         ...row,
         ...counts,
+        issues,
+        foldersDone: Number(counts.foldersDone) - issues.length,
         mode,
         stage: next ? (next.folderId ? 'folder' : 'folders') : 'all',
         folderId: next?.folderId || null,
         cursor: next?.cursor ?? row.cursor,
-        foldersDeferred: 0
+        foldersDeferred: issues.length
       } as unknown as FavoritesTask
     }
     const row = this.db.prepare('SELECT * FROM saved_tasks WHERE accountId=?').get(accountId)
@@ -205,6 +212,16 @@ export class FavoritesStore {
     if (task.status === 'partial' && status === 'running') {
       return this.transaction(() => {
         if (mode === 'update') {
+          // A partial update starts at the head again. Its own saved prefix
+          // must not count as an overlap before the prior gaps are revisited.
+          this.db.prepare("DELETE FROM saved_update_reviews WHERE taskId=? AND scope='*'").run(taskId)
+          const targets = this.db
+            .prepare('UPDATE saved_update_reviews SET pending=1 WHERE taskId=?')
+            .run(taskId)
+          if (!targets.changes) {
+            // Pre-upgrade partial updates have no per-scope review markers.
+            this.db.prepare("INSERT INTO saved_update_reviews VALUES(?,'*','',1)").run(taskId)
+          }
           this.db.prepare("UPDATE saved_updates SET cursor='0',incomplete=0,skipped=0 WHERE id=?").run(taskId)
           this.db.prepare('DELETE FROM saved_update_cursors WHERE taskId=?').run(taskId)
           this.db.prepare('DELETE FROM saved_update_jobs WHERE taskId=?').run(taskId)
@@ -301,6 +318,7 @@ export class FavoritesStore {
     this.state.touch(taskId)
   }
   defer(input: {
+    mode?: 'sync' | 'update'
     accountId: string
     taskId: string
     folderId: string
@@ -309,7 +327,7 @@ export class FavoritesStore {
     errorCode: string
   }): FavoritesTask {
     return this.transaction(() => {
-      const task = this.task(input.accountId)
+      const task = this.task(input.accountId, input.mode)
       if (
         !task ||
         task.id !== input.taskId ||
@@ -319,6 +337,30 @@ export class FavoritesStore {
         task.cursor !== input.requestCursor
       )
         throw new AppError('TASK_CHANGED', '收藏夹任务已变化，旧结果未提交。')
+      if (task.mode === 'update') {
+        this.markReview(task.id, input.folderId, task.cursor)
+        this.db
+          .prepare(
+            'INSERT OR REPLACE INTO saved_update_job_meta(taskId,folderId,reason,errorCode) VALUES(?,?,?,?)'
+          )
+          .run(task.id, input.folderId, input.reason, input.errorCode)
+        this.db
+          .prepare('UPDATE saved_update_jobs SET completed=1 WHERE taskId=? AND folderId=?')
+          .run(task.id, input.folderId)
+        const done = !this.nextUpdateJob(task.id)
+        this.db
+          .prepare(
+            'UPDATE saved_updates SET incomplete=1,status=?,reason=?,errorCode=?,updatedAt=? WHERE id=?'
+          )
+          .run(
+            done ? 'partial' : 'running',
+            done ? '部分收藏夹暂未更新，原有分类已保留。' : null,
+            done ? 'PARTIAL_SYNC' : null,
+            Date.now(),
+            task.id
+          )
+        return this.task(input.accountId, 'update')!
+      }
       this.db
         .prepare(
           'UPDATE saved_job_meta SET deferred=1,incomplete=1,reason=?,errorCode=? WHERE taskId=? AND folderId=?'
@@ -347,41 +389,35 @@ export class FavoritesStore {
         .changes
     )
   }
+  private markReview(taskId: string, scope: string, cursor: string) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO saved_update_reviews(taskId,scope,cursor) VALUES(?,?,?)')
+      .run(taskId, scope, cursor)
+  }
   private saveUpdate(input: FavoritesPage): FavoritesTask {
     return this.transaction(() => {
       const task = this.task(input.accountId, 'update')
       if (
         !task ||
         task.id !== input.taskId ||
-        !this.canSave(task, input) ||
+        task.status !== 'running' ||
         task.stage !== input.stage ||
         task.folderId !== input.folderId ||
         task.cursor !== (input.checkpointCursor ?? input.requestCursor)
       )
         throw new AppError('TASK_CHANGED', '收藏更新范围或断点已变化，本页未保存。')
       this.verifyIdentity(input.accountId, input.remoteId)
-      const known =
-        task.stage === 'all' &&
-        !!input.items?.length &&
-        !input.skipped?.length &&
-        input.items.every(
-          (item) =>
-            !!this.db
-              .prepare('SELECT 1 FROM saved_items WHERE accountId=? AND workId=?')
-              .get(input.accountId, item.id)
-        )
       const cursorKey = (cursor: string) =>
         task.stage === 'all' ? cursor : `${task.stage}:${task.folderId ?? ''}:${cursor}`
       const visited = this.db.prepare('SELECT 1 FROM saved_update_cursors WHERE taskId=? AND cursor=?')
       const traversed = input.traversedCursors ?? [input.requestCursor]
       if (
         !traversed.length ||
-        traversed.length > 6 ||
+        traversed.length > MAX_PAGE_REQUESTS ||
         traversed[0] !== task.cursor ||
         traversed.at(-1) !== input.requestCursor ||
         new Set(traversed).size !== traversed.length ||
-        (input.resumePausedAt !== undefined &&
-          traversed.slice(1).some((cursor) => visited.get(task.id, cursorKey(cursor)))) ||
+        traversed.slice(1).some((cursor) => visited.get(task.id, cursorKey(cursor))) ||
         (input.hasMore && (traversed.includes(input.cursor) || visited.get(task.id, cursorKey(input.cursor))))
       )
         throw new AppError('CURSOR_STALLED', '收藏更新游标重复或探查范围无效。')
@@ -395,6 +431,7 @@ export class FavoritesStore {
       const scan = task.stage === 'all' ? null : this.task(input.accountId)
       const scanId = scan && scan.status !== 'completed' ? scan.id : 'manual'
       let added = 0
+      let newMembership = false
       for (const item of input.items ?? []) {
         added += this.writeWork(input.accountId, item)
         if (task.stage === 'folder') {
@@ -403,6 +440,7 @@ export class FavoritesStore {
               'INSERT OR IGNORE INTO saved_members SELECT accountId,id,?,? FROM saved_folders WHERE accountId=? AND id=?'
             )
             .run(item.id, scanId, input.accountId, task.folderId)
+          if (member.changes) newMembership = true
           // An older paused full sync can later prune its unvisited members.
           if (member.changes && scanId !== 'manual')
             this.state.seen(scanId, input.accountId, task.folderId!, item.id, '', true)
@@ -415,6 +453,55 @@ export class FavoritesStore {
           .run(task.id, folder.id)
       }
       const incomplete = task.incomplete || input.skipped?.length || input.incomplete ? 1 : 0
+      // All favorites and each individual folder have independent cursor spaces.
+      // For an empty stretch remember its landing page, so even several recovered
+      // pages of known works cannot hide the rest of that stretch.
+      const scope = task.folderId ?? task.stage
+      const reviewing = this.db
+        .prepare(
+          "SELECT 1 FROM saved_update_reviews WHERE taskId=? AND scope IN (?, '*') AND pending=1 LIMIT 1"
+        )
+        .get(task.id, scope)
+      if (reviewing) {
+        if (!input.hasMore) {
+          this.db
+            .prepare('DELETE FROM saved_update_reviews WHERE taskId=? AND scope=? AND pending=1')
+            .run(task.id, scope)
+        } else {
+          const clear = this.db.prepare(
+            'DELETE FROM saved_update_reviews WHERE taskId=? AND scope=? AND cursor=? AND pending=1'
+          )
+          for (const cursor of traversed) clear.run(task.id, scope, cursor)
+        }
+      }
+      if (input.skipped?.length || input.incomplete) this.markReview(task.id, scope, input.requestCursor)
+      // A known work can be new to this folder. Use the transaction's insert
+      // results so a mixed page continues without an extra lookup per work.
+      const knownPage =
+        !reviewing &&
+        !input.incomplete &&
+        !!input.items?.length &&
+        !input.skipped?.length &&
+        added === 0 &&
+        (task.stage === 'all' || (task.stage === 'folder' && !newMembership))
+      // Only consecutive complete pages of existing membership can end a folder early.
+      let known = knownPage
+      if (task.stage === 'folder' && task.folderId) {
+        const previous = this.db
+          .prepare('SELECT knownCursor FROM saved_update_job_meta WHERE taskId=? AND folderId=?')
+          .get(task.id, task.folderId)
+        known = knownPage && previous?.knownCursor === task.cursor
+        if (knownPage && input.hasMore && !known)
+          this.db
+            .prepare(
+              'INSERT OR REPLACE INTO saved_update_job_meta(taskId,folderId,knownCursor) VALUES(?,?,?)'
+            )
+            .run(task.id, task.folderId, input.cursor)
+        else if (previous)
+          this.db
+            .prepare('DELETE FROM saved_update_job_meta WHERE taskId=? AND folderId=?')
+            .run(task.id, task.folderId)
+      }
       if (task.stage === 'all') {
         // The empty folder ID represents the folder-list job, queued before any folder's items.
         if (!input.hasMore || known)
@@ -422,7 +509,7 @@ export class FavoritesStore {
       } else {
         this.db
           .prepare('UPDATE saved_update_jobs SET cursor=?,completed=? WHERE taskId=? AND folderId=?')
-          .run(input.cursor, +!input.hasMore, task.id, task.folderId ?? '')
+          .run(input.cursor, +(!input.hasMore || known), task.id, task.folderId ?? '')
       }
       const done = task.stage !== 'all' && !this.nextUpdateJob(task.id)
       this.db
@@ -438,7 +525,7 @@ export class FavoritesStore {
           input.skipped?.length ?? 0,
           done
             ? incomplete
-              ? '收藏与收藏夹已更新，部分异常条目待复查。'
+              ? '收藏已更新，部分作品或收藏夹待复查。'
               : '收藏与收藏夹已更新，历史同步断点保留。'
             : null,
           done && incomplete ? 'PARTIAL_SYNC' : null,
@@ -448,11 +535,6 @@ export class FavoritesStore {
       return this.task(input.accountId, 'update')!
     })
   }
-  private canSave(task: FavoritesTask, input: FavoritesPage): boolean {
-    return input.resumePausedAt === undefined
-      ? task.status === 'running'
-      : task.status === 'paused' && task.updatedAt === input.resumePausedAt
-  }
   save(input: FavoritesPage): FavoritesTask {
     if (input.mode === 'update') return this.saveUpdate(input)
     return this.transaction(() => {
@@ -460,7 +542,7 @@ export class FavoritesStore {
       if (
         !task ||
         task.id !== input.taskId ||
-        !this.canSave(task, input) ||
+        task.status !== 'running' ||
         task.stage !== input.stage ||
         task.folderId !== input.folderId ||
         task.cursor !== (input.checkpointCursor ?? input.requestCursor)
@@ -475,18 +557,17 @@ export class FavoritesStore {
       const traversed = input.traversedCursors ?? [input.requestCursor]
       if (
         !traversed.length ||
-        traversed.length > 6 ||
+        traversed.length > MAX_PAGE_REQUESTS ||
         traversed[0] !== task.cursor ||
         traversed.at(-1) !== input.requestCursor ||
         new Set(traversed).size !== traversed.length ||
-        (input.resumePausedAt !== undefined &&
-          traversed
-            .slice(1)
-            .some((cursor) =>
-              this.db
-                .prepare('SELECT 1 FROM saved_cursors WHERE taskId=? AND scope=? AND cursor=?')
-                .get(task.id, scope, cursor)
-            ))
+        traversed
+          .slice(1)
+          .some((cursor) =>
+            this.db
+              .prepare('SELECT 1 FROM saved_cursors WHERE taskId=? AND scope=? AND cursor=?')
+              .get(task.id, scope, cursor)
+          )
       )
         throw new AppError('CURSOR_STALLED', '收藏空页探查范围无效，原断点保留。')
       if (

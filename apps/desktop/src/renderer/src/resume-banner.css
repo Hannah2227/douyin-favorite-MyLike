@@ -1,0 +1,379 @@
+.queue-choices {
+  display: grid;
+  gap: 10px;
+  padding: 0 22px 18px;
+}
+.queue-choices .queue-choice {
+  width: 100%;
+  height: auto;
+  display: flex;
+  gap: 12px;
+  text-align: left;
+  justify-content: flex-start;
+  padding: 10px;
+  background: var(--surface2);
+  border: 1px solid transparent;
+}
+.queue-choice .cover-artwork {
+  position: relative;
+  width: 48px;
+  height: 60px;
+  flex: none;
+  overflow: hidden;
+  border-radius: 7px;
+}
+.queue-choices .queue-choice[aria-pressed='true'] {
+  background: var(--soft);
+  border-color: var(--accent);
+}
+.queue-choices .queue-choice:hover:enabled {
+  border-color: var(--accent);
+}
+.queue-choices .queue-choice > span:last-child {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.queue-choice b,
+.queue-choice small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queue-choice small {
+  font-size: 12px;
+  opacity: 0.8;
+}
+.queue-choice progress {
+  width: 100%;
+  height: 5px;
+  accent-color: var(--accent);
+}
+.queue-choices .panel-actions {
+  flex-wrap: wrap;
+}
+
+.resume-banner {
+  --mode-color: #ff99b0;
+  gap: clamp(16px, 2vw, 32px);
+  container-type: inline-size;
+}
+.resume-banner[data-mode='shuffle'] {
+  --mode-color: #8de5e2;
+}
+.resume-banner[data-mode='shuffle']:not(.folded) {
+  background: linear-gradient(125deg, #0c2338, #235567 65%, #548789);
+}
+.resume-banner[data-mode='shuffle']::before {
+  background: linear-gradient(90deg, #051824f5, #082833a8 44%, #0c17251a 90%);
+}
+.resume-banner .resume-close {
+  height: 30px;
+  width: 30px;
+}
+.resume-banner .resume-close.resume-fold {
+  right: 52px;
+}
+.resume-banner button.resume-emblem,
+.resume-banner button.resume-emblem:hover:enabled {
+  display: grid;
+  place-items: center;
+  position: relative;
+  flex: none;
+  color: var(--mode-color);
+  width: 80px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #ffffff17;
+  box-shadow: inset 0 0 0 5px #ffffff19;
+  border: 0;
+  padding: 0;
+}
+.resume-emblem svg:first-child {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.resume-emblem svg:nth-child(2) {
+  margin-left: 4px;
+}
+.resume-copy {
+  flex: 1;
+  max-width: calc(100% - 84px);
+}
+.resume-copy small,
+.folded-title {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  min-width: 0;
+}
+.resume-copy h2,
+.resume-copy small {
+  max-width: min(94%, 800px);
+}
+.resume-switch,
+.resume-line,
+.resume-modes,
+.resume-picker {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.resume-line {
+  gap: 10px;
+  min-width: 0;
+}
+.resume-switch {
+  gap: 10px;
+}
+.resume-banner:not(.folded) .resume-switch {
+  position: absolute;
+  right: 22px;
+  bottom: 20px;
+}
+.resume-banner:not(.folded) .resume-caption {
+  display: inline;
+  font-size: 14px;
+  color: #ffffffe6;
+}
+.resume-banner:not(.folded) .resume-copy h2 {
+  margin-top: 6px;
+}
+.resume-banner.folded {
+  clip-path: inset(0 round 15px);
+}
+.resume-caption {
+  font-size: 13px;
+  flex: none;
+}
+.resume-modes,
+.resume-picker {
+  background: #0c122b91;
+  border-radius: 24px;
+  padding: 4px;
+  flex: none;
+}
+.resume-line button {
+  height: 38px;
+  border: 0;
+  border-radius: 22px;
+  font-size: 15px;
+  font-weight: 600;
+  gap: 4px;
+  padding: 0 16px;
+  background: transparent;
+  color: #ffffffdc;
+}
+.resume-picker button {
+  width: 38px;
+  padding: 0;
+}
+.resume-line button[aria-pressed='true'],
+.resume-line button[aria-pressed='true']:enabled:hover {
+  background: var(--mode-color);
+  color: #161924;
+}
+.resume-line button[aria-pressed='false']:enabled:hover {
+  color: white;
+  background: #ffffff17;
+}
+.resume-line button:disabled {
+  opacity: 0.48;
+}
+.resume-banner.folded {
+  height: 54px;
+  padding: 0 16px;
+  background: var(--surface2);
+  color: var(--text);
+  border-radius: 15px;
+}
+.resume-banner.folded:before {
+  display: none;
+}
+.folded .resume-copy {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-shadow: none;
+}
+.folded .resume-line {
+  flex: 1;
+}
+.folded .resume-copy > button {
+  margin: 0;
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  background: var(--mode-color);
+  color: #191a29;
+}
+.folded .resume-close {
+  color: inherit;
+  background: transparent;
+  border: 0;
+}
+.folded :is(.resume-modes, .resume-picker) {
+  background: var(--surface);
+}
+.folded .resume-line button:not([aria-pressed='true']) {
+  color: var(--muted);
+}
+@media (max-height: 720px) {
+  .resume-copy h2 {
+    margin: 4px 0;
+    font-size: 23px;
+  }
+  .resume-copy > button {
+    margin-top: 8px;
+    height: 32px;
+  }
+}
+@container (max-width:750px) {
+  .folded .resume-caption {
+    display: none;
+  }
+  .resume-switch {
+    gap: 6px;
+  }
+}
+@container (max-width:670px) {
+  .resume-line button {
+    font-size: 13px;
+    height: 28px;
+    padding-inline: 9px;
+  }
+  .resume-picker button {
+    width: 28px;
+    padding: 0;
+  }
+  .resume-caption {
+    display: none;
+  }
+}
+@container (max-width:600px) {
+  .resume-banner button.resume-emblem,
+  .resume-banner button.resume-emblem:hover:enabled {
+    width: 56px;
+  }
+  .folded .resume-caption {
+    display: none;
+  }
+}
+@container (max-width:520px) {
+  .resume-caption,
+  .folded-title {
+    display: none;
+  }
+  .resume-line {
+    gap: 4px;
+  }
+  .resume-modes button {
+    padding-inline: 7px;
+  }
+  .folded .resume-copy > button {
+    font-size: 0;
+    gap: 0;
+    width: 30px;
+    padding: 0;
+  }
+  .folded .resume-copy {
+    gap: 3px;
+  }
+}
+@container (max-width:420px) {
+  .resume-modes svg {
+    display: none;
+  }
+  .resume-line button {
+    height: 24px;
+  }
+  .resume-picker button {
+    width: 24px;
+  }
+  .resume-line :is(.resume-modes, .resume-picker) {
+    gap: 1px;
+    padding: 2px;
+  }
+  .resume-banner button.resume-emblem,
+  .resume-banner button.resume-emblem:hover:enabled {
+    width: 42px;
+  }
+  .resume-emblem svg:nth-child(2) {
+    width: 18px;
+  }
+  .resume-line {
+    gap: 3px;
+  }
+}
+@container (max-width:310px) {
+  .resume-copy h2 {
+    font-size: 16px;
+  }
+  .resume-modes button {
+    padding: 0 4px;
+  }
+  .resume-picker button {
+    width: 18px;
+  }
+}
+
+@container (max-width:545px) {
+  .resume-banner:not(.folded) .resume-switch {
+    right: 12px;
+    bottom: 10px;
+  }
+  .resume-banner:not(.folded) .resume-copy > button {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    font-size: 0;
+    gap: 0;
+  }
+  .resume-banner:not(.folded) .resume-copy {
+    padding-bottom: 10px;
+  }
+  .resume-switch {
+    gap: 3px;
+  }
+  .resume-modes,
+  .resume-picker {
+    gap: 1px;
+    padding: 2px;
+  }
+  .resume-line button {
+    height: 26px;
+  }
+  .resume-picker button {
+    width: 26px;
+  }
+  .resume-modes button {
+    padding-inline: 6px;
+  }
+}
+@container (max-width:420px) {
+  .resume-banner:not(.folded) .resume-copy > button {
+    visibility: hidden;
+  }
+  .resume-banner:not(.folded) .resume-copy {
+    padding-bottom: 0;
+  }
+  .resume-modes button {
+    padding-inline: 5px;
+  }
+  .resume-line button {
+    height: 24px;
+  }
+  .resume-picker button {
+    width: 22px;
+  }
+}

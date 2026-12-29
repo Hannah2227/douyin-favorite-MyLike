@@ -60,8 +60,14 @@ function reserve(store: Store) {
 }
 const finish = (store: Store, status: 'success' | 'unknown') =>
   store.call('unlikeFinish', { ...scope, workId: '1', status, reason: null, errorCode: null })
-function service(store: Store, request: (...args: any[]) => Promise<any>) {
-  const db = { call: async (method: any, input: any) => store.call(method, input) } as Database
+function service(store: Store, request: (...args: any[]) => Promise<any>, afterReserve?: () => void) {
+  const db = {
+    call: async (method: any, input: any) => {
+      const result = store.call(method, input)
+      if (method === 'unlikeReserve') afterReserve?.()
+      return result
+    }
+  } as Database
   const value = new UnlikeService(
     db,
     { request },
@@ -139,6 +145,85 @@ it('recovers an interrupted write as unknown, blocks new writes across history, 
   expect(
     reopened.call('unlikeCreate', { accountId: 'a', id: 'new', mode: 'single', workIds: ['1'] }).pending
   ).toBe(1)
+})
+it.each(['likes', 'favorites'] as const)(
+  'releases a stopped %s reservation without sending or losing the item',
+  async (source) => {
+    const { store } = setup()
+    if (source === 'favorites') collectFavorites(store)
+    const writes: string[] = []
+    let interrupt = true
+    const value = service(
+      store,
+      async (_account, operation, parameters) => {
+        if (operation === 'detail') return favoriteDetail(parameters.aweme_id)
+        writes.push(parameters.aweme_id)
+        return { status_code: 0 }
+      },
+      () => {
+        if (interrupt) void value.stop()
+      }
+    )
+    const task = await value.start('a', ['1', '2'], 'batch', source)
+    await settled(value)
+    expect(writes).toEqual([])
+    expect(store.call('unlikeTask', { accountId: 'a', taskId: task.id })).toMatchObject({
+      status: 'stopped',
+      pending: 2,
+      inflight: 0,
+      unknown: 0,
+      failed: 0
+    })
+    expect(store.call('query', { ...query, source }).total).toBe(2)
+    interrupt = false
+    await value.resume('a', task.id)
+    await settled(value)
+    expect(writes).toEqual(['1', '2'])
+  }
+)
+it('checks the task owner and stops a reserved write during page preparation', async () => {
+  const { store } = setup()
+  let prepared!: () => void, proceed!: () => void
+  const ready = new Promise<void>((resolve) => {
+    prepared = resolve
+  })
+  const waiting = new Promise<void>((resolve) => {
+    proceed = resolve
+  })
+  let writes = 0
+  const value = service(store, async (_owner, _operation, _params, options) => {
+    prepared()
+    await waiting
+    options.beforeDispatch()
+    writes++
+    return { status_code: 0 }
+  })
+  const task = await value.start('a', ['1'], 'single')
+  await ready
+  await value.stop({ accountId: 'b', taskId: task.id })
+  await value.stop({ accountId: 'a', taskId: 'another' })
+  expect(value.running).toBe(true)
+  const target = { accountId: 'a', taskId: task.id }
+  const stop = value.stop(target)
+  proceed()
+  await stop
+  expect(writes).toBe(0)
+  expect(store.call('unlikeTask', target)).toMatchObject({
+    status: 'stopped',
+    pending: 1,
+    inflight: 0,
+    unknown: 0
+  })
+})
+it('cannot release an unknown write as unsent', () => {
+  const { store } = setup()
+  create(store)
+  reserve(store)
+  finish(store, 'unknown')
+  expect(() =>
+    store.call('unlikeUpdate', { ...scope, status: 'stopped', unsentWorkId: '1', reason: null })
+  ).toThrow(/不能撤销/)
+  expect(store.call('unlikeTask', scope)).toMatchObject({ status: 'running', unknown: 1, pending: 1 })
 })
 it('waits for an inflight success when stopped, and sends no following write', async () => {
   const { store } = setup()
@@ -295,6 +380,46 @@ function collectFavorites(store: Store) {
     }
   }
 }
+it('pins unresolved tasks across sources ahead of 50 ordinary records and unpins only after the last check', () => {
+  const { store, file } = setup()
+  collectFavorites(store)
+  function add(id: string, source: 'likes' | 'favorites', workIds: string[], accountId = 'a') {
+    store.call('unlikeCreate', { accountId, id, mode: 'batch', source, workIds })
+    for (const workId of workIds) {
+      const target = { accountId, taskId: id, workId }
+      store.call('unlikeReserve', target)
+      store.call('unlikeFinish', { ...target, status: 'unknown', reason: null, errorCode: 'TIMEOUT' })
+    }
+    store.call('unlikeUpdate', { accountId, taskId: id, status: 'completed', reason: null })
+  }
+  add('old', 'likes', ['1', '2'])
+  add('other', 'favorites', ['1'], 'b')
+  for (let i = 0; i < 51; i++) {
+    const id = 'normal-' + i
+    store.call('unlikeCreate', { accountId: 'a', id, mode: 'single', source: 'favorites', workIds: ['2'] })
+    store.call('unlikeUpdate', { accountId: 'a', taskId: id, status: 'stopped', reason: null })
+  }
+  add('new', 'favorites', ['1'])
+  store.call('close', undefined)
+  const reopened = new Store(file)
+  stores.push(reopened)
+  const history = () => reopened.call('unlikeHistory', { accountId: 'a' })
+  const ordinary = Array.from({ length: 50 }, (_, i) => 'normal-' + (50 - i))
+  expect(history().map((t) => t.id)).toEqual(['new', 'old', ...ordinary])
+  expect(history()[1]).toEqual(reopened.call('unlikeTask', { accountId: 'a', taskId: 'old' }))
+  expect(reopened.call('unlikeHistory', { accountId: 'b' }).map((t) => t.id)).toEqual(['other'])
+  const resolve = (taskId: string, workId: string) =>
+    reopened.call('unlikeResolve', { accountId: 'a', taskId, workId, liked: true })
+  resolve('old', '1')
+  expect(history()[1]).toMatchObject({ id: 'old', unknown: 1, failed: 1 })
+  expect(() => reopened.call('likeWriteGuard', { accountId: 'a', workId: '2' })).toThrow(/结果未知/)
+  resolve('old', '2')
+  expect(history().map((t) => t.id)).toEqual(['new', ...ordinary])
+  expect(reopened.call('likeWriteGuard', { accountId: 'a', workId: '2' })).toBeNull()
+  expect(() => reopened.call('favoriteWriteGuard', { accountId: 'a', workId: '1' })).toThrow(/结果未知/)
+  resolve('new', '1')
+  expect(history().map((t) => t.id)).toEqual(['new', ...ordinary.slice(0, 49)])
+})
 const favoriteDetail = (id: string, collected = true) => ({
   status_code: 0,
   aweme_detail: {

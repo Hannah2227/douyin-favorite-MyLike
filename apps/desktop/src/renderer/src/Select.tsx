@@ -5,6 +5,10 @@ import './select.css'
 type Option = { value: string; label: string; disabled?: boolean }
 type Props = {
   label: string
+  triggerLabel?: React.ReactNode
+  avatar?: string
+  avatarUrl?: string | null
+  connected?: boolean
   value: string
   options: Option[]
   onChange: (value: string) => void
@@ -12,12 +16,23 @@ type Props = {
 }
 
 /** Shared select-only combobox. The popover's top layer avoids clipping by scroll containers. */
-export function Select({ label, value, options, onChange, disabled }: Props) {
+export function Select({
+  label,
+  value,
+  options,
+  onChange,
+  disabled,
+  avatar,
+  avatarUrl,
+  triggerLabel,
+  connected
+}: Props) {
   const id = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const popup = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(-1)
+  const pointer = useRef(false)
   const typed = useRef({ text: '', at: 0 })
   const selected = options.findIndex((option) => option.value === value)
   const signature = options.map((option) => `${option.value}:${!!option.disabled}`).join('|')
@@ -32,6 +47,7 @@ export function Select({ label, value, options, onChange, disabled }: Props) {
     if (disabled || !options.length) setOpen(false)
   }, [disabled, options.length])
   useEffect(() => {
+    pointer.current = false
     if (open) setActive(selected >= 0 ? selected : options.findIndex((option) => !option.disabled))
   }, [open, value, signature])
   useLayoutEffect(() => {
@@ -48,14 +64,14 @@ export function Select({ label, value, options, onChange, disabled }: Props) {
       const safeTop = Math.max(8, overlay?.visible ? overlay.getTitlebarAreaRect().bottom + 8 : 8)
       const above = rect.top - safeTop - 6
       const below = innerHeight - rect.bottom - 14
-      const up = below < Math.min(180, options.length * 36 + 12) && above > below
-      const height = Math.max(36, Math.min(320, up ? above : below))
-      const width = Math.min(Math.max(rect.width, 180), innerWidth - 16)
+      const up = below < Math.min(300, options.length * 36 + 12) && above > below
+      const height = Math.max(36, Math.min(300, Math.floor(((up ? above : below) - 12) / 36) * 36 + 12))
+      const width = Math.min(Math.max(rect.width, avatar ? 232 : 148), innerWidth - 16)
       Object.assign(node.style, {
         width: `${width}px`,
         maxHeight: `${height}px`,
         left: `${Math.max(8, Math.min(rect.left, innerWidth - width - 8))}px`,
-        top: `${up ? Math.max(safeTop, rect.top - Math.min(node.scrollHeight, height) - 6) : rect.bottom + 6}px`
+        top: `${up ? Math.max(safeTop, rect.top - Math.min(node.scrollHeight + 2, height) - 6) : rect.bottom + 6}px`
       })
     }
     position()
@@ -79,7 +95,8 @@ export function Select({ label, value, options, onChange, disabled }: Props) {
     }
   }, [open, signature])
   useEffect(() => {
-    if (open) popup.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' })
+    if (open && !pointer.current)
+      popup.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' })
   }, [open, active])
   const keydown = (event: KeyboardEvent) => {
     const enabled = options
@@ -135,10 +152,28 @@ export function Select({ label, value, options, onChange, disabled }: Props) {
         aria-activedescendant={open && active >= 0 ? `${id}-${active}` : undefined}
         disabled={disabled || !options.length}
         onClick={() => setOpen(!open)}
+        onKeyDownCapture={() => {
+          pointer.current = false
+        }}
         onKeyDown={keydown}
         title={options[selected]?.label}
       >
-        <span>{options[selected]?.label ?? '请选择'}</span>
+        {avatar && (
+          <b className="rail-avatar" aria-hidden="true" data-connected={connected} data-initial={avatar}>
+            {avatarUrl?.startsWith('https://') && (
+              <img
+                key={avatarUrl}
+                alt=""
+                src={avatarUrl}
+                referrerPolicy="no-referrer"
+                onError={(e) => {
+                  e.currentTarget.hidden = true
+                }}
+              />
+            )}
+          </b>
+        )}
+        <span>{triggerLabel ?? options[selected]?.label ?? '请选择'}</span>
         <ChevronDown size={14} />
       </button>
       {open && (
@@ -157,11 +192,15 @@ export function Select({ label, value, options, onChange, disabled }: Props) {
               role="option"
               id={`${id}-${index}`}
               data-index={index}
+              data-action={avatar && option.value.startsWith('action:') ? option.value : undefined}
               aria-selected={option.value === value}
               aria-disabled={!!option.disabled}
               className={`select-option${index === active ? ' is-active' : ''}`}
               onPointerMove={() => {
-                if (!option.disabled) setActive(index)
+                if (!option.disabled && active !== index) {
+                  pointer.current = true
+                  setActive(index)
+                }
               }}
               onClick={() => choose(index)}
             >

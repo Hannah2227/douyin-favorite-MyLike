@@ -61,11 +61,19 @@ test('settles an inflight write even when optional window preferences are corrup
     expect(
       (
         await page.evaluate(
-          (accountId) => window.mylike.invoke('collectPage', { accountId, continue: false }),
+          (accountId) => window.mylike.invoke('collectionStart', { accountId, mode: 'update' }),
           accountId
         )
       ).ok
     ).toBe(true)
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const result = await window.mylike.invoke('snapshot', {})
+          return result.ok && result.data.collection?.status
+        })
+      )
+      .toBe('completed')
     expect(
       (
         await page.evaluate(

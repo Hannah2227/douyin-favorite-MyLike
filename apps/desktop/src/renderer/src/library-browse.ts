@@ -1,4 +1,5 @@
-import { filterSchema, type Filter } from '../../shared/contracts'
+import { filterSchema } from '../../shared/library-schema'
+import type { Filter } from '../../shared/contracts'
 import type { AppPreferences } from '../../shared/preferences'
 
 type BrowseMode = AppPreferences['libraryMode']

@@ -1,3 +1,4 @@
+export const rateLimitMessage = '抖音已对当前请求限流。建议等一两天，待限制解除后再试。'
 export type RecoveryAction = 'retry' | 'login' | 'verify' | 'check-result' | 'update'
 export interface TaskRecoveryView {
   title: string
@@ -29,11 +30,12 @@ export function taskRecovery(code?: string | null, unknown = false): TaskRecover
     case 'VERIFICATION_REQUIRED':
       return {
         title: '需要完成验证',
-        message: '请在抖音窗口完成验证，再继续操作。已同步的内容会保留。',
+        message: '请在抖音窗口完成验证。已同步的内容会保留。',
         action: 'verify',
         actionLabel: '去验证'
       }
     case 'RATE_LIMITED':
+      return { title: '请求受限', message: rateLimitMessage, action: 'retry', actionLabel: '稍后重试' }
     case 'UPSTREAM_RISK_CONTROL':
       return {
         title: '暂时无法继续',
@@ -66,12 +68,6 @@ export function taskRecovery(code?: string | null, unknown = false): TaskRecover
         actionLabel: '重试'
       }
     case 'FAVORITE_EMPTY_PAGE':
-      return {
-        title: '暂时无法继续收藏采集',
-        message: '抖音暂未返回这一页收藏，已保留进度。请点击“核验状态”。',
-        action: 'retry',
-        actionLabel: '核验状态'
-      }
     case 'EMPTY_RESPONSE':
     case 'EMPTY_PAGE':
     case 'EMPTY_PAGE_LIMIT':
