@@ -231,7 +231,7 @@ it('upgrades a v5 library and playback queue without losing data, keeping a cons
   try {
     dropFavoriteExtensions(old)
     old.exec(
-      'DROP TABLE saved_cursors;DROP TABLE saved_jobs;DROP TABLE saved_tasks;DROP TABLE saved_members;DROP TABLE saved_folders;DROP TABLE saved_items;ALTER TABLE playback_queues DROP COLUMN source;ALTER TABLE unlike_tasks DROP COLUMN source;PRAGMA user_version=5;'
+      'DROP TABLE saved_cursors;DROP TABLE saved_jobs;DROP TABLE saved_tasks;DROP TABLE saved_members;DROP TABLE saved_folders;DROP TABLE saved_items;ALTER TABLE playback_queues DROP COLUMN source;ALTER TABLE unlike_tasks DROP COLUMN source;ALTER TABLE works DROP COLUMN likeCount;ALTER TABLE works DROP COLUMN commentCount;ALTER TABLE works DROP COLUMN collectCount;PRAGMA user_version=5;'
     )
   } finally {
     old.close()
@@ -316,7 +316,7 @@ it('removes an account from current data and all backup versions without losing 
   try {
     dropFavoriteExtensions(old)
     old.exec(
-      'DROP TABLE saved_cursors;DROP TABLE saved_jobs;DROP TABLE saved_tasks;DROP TABLE saved_members;DROP TABLE saved_folders;DROP TABLE saved_items;ALTER TABLE playback_queues DROP COLUMN source;ALTER TABLE unlike_tasks DROP COLUMN source;PRAGMA user_version=5;'
+      'DROP TABLE saved_cursors;DROP TABLE saved_jobs;DROP TABLE saved_tasks;DROP TABLE saved_members;DROP TABLE saved_folders;DROP TABLE saved_items;ALTER TABLE playback_queues DROP COLUMN source;ALTER TABLE unlike_tasks DROP COLUMN source;ALTER TABLE works DROP COLUMN likeCount;ALTER TABLE works DROP COLUMN commentCount;ALTER TABLE works DROP COLUMN collectCount;PRAGMA user_version=5;'
     )
   } finally {
     old.close()

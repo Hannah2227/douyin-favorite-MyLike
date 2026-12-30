@@ -3,6 +3,7 @@ import { FolderHeart, LoaderCircle, LockKeyhole, PlusCircle, Star, X } from 'luc
 import type { FavoriteEditor, PlaybackScope } from '../../shared/contracts'
 import { call, CommandError } from './api'
 import { favoriteWriteMessage } from './favorite-feedback'
+import { useBrand } from './brand'
 import './favorite-dialog.css'
 
 export function FavoriteDialog({
@@ -16,6 +17,7 @@ export function FavoriteDialog({
   login: () => void
   updateCollected: (value: boolean) => void
 }) {
+  const { t, platform } = useBrand()
   const dialog = useRef<HTMLDialogElement>(null)
   const mounted = useRef(false),
     pending = useRef(false),
@@ -80,7 +82,7 @@ export function FavoriteDialog({
       }
     } catch (error) {
       if (mounted.current) {
-        setError(favoriteWriteMessage(error, 'save'))
+        setError(favoriteWriteMessage(error, 'save', platform))
         setNeedsReload(true)
       }
     } finally {
@@ -109,7 +111,7 @@ export function FavoriteDialog({
       setCreating(false)
     } catch (error) {
       if (mounted.current) {
-        setError(favoriteWriteMessage(error, 'create'))
+        setError(favoriteWriteMessage(error, 'create', platform))
         if (!(error instanceof CommandError && error.code === 'FOLDER_EXISTS')) setNeedsReload(true)
       }
     } finally {
@@ -243,7 +245,7 @@ export function FavoriteDialog({
             重新读取
           </button>
           <button disabled={busy} onClick={login}>
-            打开抖音登录 / 验证
+            {t('打开抖音登录 / 验证')}
           </button>
         </div>
       )}

@@ -2,6 +2,7 @@ import { AccountManagementDialog } from './AccountManagementDialog'
 import { useEffect, useState } from 'react'
 import type { Account } from '../../shared/contracts'
 import { call, type Perform } from './api'
+import { useBrand } from './brand'
 
 export function AccountPanel({
   account,
@@ -16,6 +17,7 @@ export function AccountPanel({
 }) {
   const [name, setName] = useState(account?.name ?? ''),
     [confirmRemove, setConfirmRemove] = useState(false)
+  const { t } = useBrand()
   useEffect(() => {
     setName(account?.name ?? '')
     setConfirmRemove(false)
@@ -32,7 +34,10 @@ export function AccountPanel({
       <h2>当前账号</h2>
       <div className="setting-row">
         <span>
-          本地名称<small>抖音昵称：{account.nickname || '尚未检查'}</small>
+          本地名称
+          <small>
+            {t('抖音昵称')}：{account.nickname || '尚未检查'}
+          </small>
         </span>
         <div className="account-name-editor">
           <input

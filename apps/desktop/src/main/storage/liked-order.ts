@@ -23,12 +23,18 @@ CREATE TABLE IF NOT EXISTS liked_order_progress (
 export const likedOrderJoin = 'LEFT JOIN liked_order l ON l.accountId=a.accountId AND l.workId=a.workId'
 export const likedOrderSort = 'ORDER BY l.generation DESC,l.position,w.publishedAt DESC,w.id DESC'
 
-export function recordLikedOrder(db: DatabaseSync, task: CollectionTask, items: Work[]): void {
-  if (!items.length) return
-  const newest = task.phase === 'head' || task.mode === 'full'
-  let run = db
-    .prepare('SELECT generation,nextPosition FROM liked_order_progress WHERE taskId=? AND phase=?')
-    .get(task.id, task.phase) as { generation: number; nextPosition: number } | undefined
+export function recordLikedOrder(
+  db: DatabaseSync,
+  task: CollectionTask,
+  items: Work[],
+  shared?: { generation: number; nextPosition: number }
+): { generation: number; nextPosition: number } {
+  const newest = task.phase === 'head' || task.mode === 'full' || task.mode === 'order'
+  let run = shared
+    ? { ...shared }
+    : (db
+        .prepare('SELECT generation,nextPosition FROM liked_order_progress WHERE taskId=? AND phase=?')
+        .get(task.id, task.phase) as { generation: number; nextPosition: number } | undefined)
   if (!run) {
     const extreme = db
       .prepare(
@@ -38,7 +44,6 @@ export function recordLikedOrder(db: DatabaseSync, task: CollectionTask, items: 
       )
       .get(task.accountId)
     run = { generation: Number(extreme?.n ?? 0) + (newest ? 1 : -1), nextPosition: 0 }
-    db.prepare('INSERT INTO liked_order_progress VALUES(?,?,?,0)').run(task.id, task.phase, run.generation)
   }
   const save = db.prepare(
     newest
@@ -46,9 +51,9 @@ export function recordLikedOrder(db: DatabaseSync, task: CollectionTask, items: 
       : 'INSERT OR IGNORE INTO liked_order VALUES(?,?,?,?)'
   )
   for (const item of items) save.run(task.accountId, item.id, run.generation, run.nextPosition++)
-  db.prepare('UPDATE liked_order_progress SET nextPosition=? WHERE taskId=? AND phase=?').run(
-    run.nextPosition,
-    task.id,
-    task.phase
-  )
+  // 无论是否为新建/续建任务卡，都把同一轮的 generation/nextPosition 写回当前任务进度表
+  db.prepare(
+    'INSERT INTO liked_order_progress VALUES(?,?,?,?) ON CONFLICT(taskId,phase) DO UPDATE SET generation=excluded.generation,nextPosition=excluded.nextPosition'
+  ).run(task.id, task.phase, run.generation, run.nextPosition)
+  return { generation: run.generation, nextPosition: run.nextPosition }
 }

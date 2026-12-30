@@ -361,7 +361,7 @@ it(
   process.env.CI ? 30_000 : 5_000
 )
 
-it('keeps the v7 core layout and preserves current folder progress without an incompatible version bump', () => {
+it('keeps the v8 core layout and preserves current folder progress without an incompatible version bump', () => {
   const { store, file, root } = setup()
   let task = folders(store, 'sync', 1)
   task = save(store, task, { items: [work('1')], cursor: '5', hasMore: true })
@@ -379,7 +379,7 @@ it('keeps the v7 core layout and preserves current folder progress without an in
   expect(reopened.call('query', { ...query, folderId: '8' }).items.map((w) => w.id)).toEqual(['1'])
   expect(readdirSync(root).includes('backups')).toBe(false)
   const db = new DatabaseSync(file, { readOnly: true })
-  expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(7)
+  expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(8)
   expect(
     db
       .prepare('PRAGMA table_info(saved_tasks)')

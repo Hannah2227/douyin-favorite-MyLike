@@ -79,7 +79,7 @@ afterEach(async () => {
 describe('durable collection tasks', () => {
   it('commits the full empty-page path with actual content and rejects later cycles through that path', () => {
     const { store } = setup()
-    start(store)
+    start(store, 'update')
     page(store, '0', '10', [work('1')])
     const input = {
       accountId: 'a',
@@ -154,22 +154,28 @@ describe('durable collection tasks', () => {
     save(store, [work('1')], '9007199254740993000')
     start(store)
     store.call('updateCollection', { accountId: 'a', taskId: 'task', status: 'paused', reason: 'pause' })
-    // This full traversal was paused at zero, before its first committed page.
+    // 全量扫描被暂停后改走「更新顶部」：不能把全量扫描游标写入历史断点，历史仍指向原深游标
     expect(start(store, 'incremental')).toMatchObject({
       mode: 'incremental',
       phase: 'head',
       cursor: '0',
-      backfillCursor: '0'
+      backfillCursor: '9007199254740993000'
     })
     expect(page(store, '0', '10', [work('1'), work('2')])).toMatchObject({ status: 'running', added: 1 })
     expect(page(store, '10', '20', [work('1')])).toMatchObject({
       status: 'completed',
       phase: 'head',
-      backfillCursor: '0'
+      backfillCursor: '9007199254740993000'
     })
-    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({ cursor: '0', hasMore: true })
+    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({
+      cursor: '9007199254740993000',
+      hasMore: true
+    })
     expect(() => start(store, 'recheck')).toThrow(/继续历史/)
-    expect(start(store, 'update')).toMatchObject({ phase: 'backfill', cursor: '0' })
+    expect(start(store, 'update')).toMatchObject({
+      phase: 'backfill',
+      cursor: '9007199254740993000'
+    })
   })
   it('keeps a deep checkpoint even if the incremental scan receives an explicit terminal empty page', () => {
     const { store } = setup()
@@ -257,7 +263,7 @@ describe('durable collection tasks', () => {
   })
   it('rolls back task progress, cursor and rows together; rejects stale or paused page commits', () => {
     const { store } = setup()
-    start(store)
+    start(store, 'update')
     page(store, '0', '10', [work('1')])
     expect(() =>
       page(store, '10', '20', [work('2'), { ...work('3'), title: undefined as unknown as string }])
@@ -298,7 +304,7 @@ describe('durable collection tasks', () => {
     const old = new DatabaseSync(file)
     dropFavoriteExtensions(old)
     old.exec(
-      'DROP TABLE saved_cursors; DROP TABLE saved_jobs; DROP TABLE saved_tasks; DROP TABLE saved_members; DROP TABLE saved_folders; DROP TABLE saved_items; DROP TABLE unlike_items; DROP TABLE unlike_tasks; DROP TABLE playback_items; DROP TABLE playback_queues; DROP TABLE collection_cursors; DROP TABLE collection_tasks; DROP INDEX account_items_work; DROP INDEX account_items_collected; ALTER TABLE accounts DROP COLUMN lastVerifiedAt; ALTER TABLE account_items DROP COLUMN platformSeen; PRAGMA user_version=1;'
+      'DROP TABLE saved_cursors; DROP TABLE saved_jobs; DROP TABLE saved_tasks; DROP TABLE saved_members; DROP TABLE saved_folders; DROP TABLE saved_items; DROP TABLE unlike_items; DROP TABLE unlike_tasks; DROP TABLE playback_items; DROP TABLE playback_queues; DROP TABLE collection_cursors; DROP TABLE collection_tasks; DROP INDEX account_items_work; DROP INDEX account_items_collected; ALTER TABLE accounts DROP COLUMN lastVerifiedAt; ALTER TABLE account_items DROP COLUMN platformSeen; ALTER TABLE works DROP COLUMN likeCount; ALTER TABLE works DROP COLUMN commentCount; ALTER TABLE works DROP COLUMN collectCount; PRAGMA user_version=1;'
     )
     old.prepare('UPDATE checkpoints SET cursor=?').run('9007199254740993000')
     const upgraded = new Store(file)

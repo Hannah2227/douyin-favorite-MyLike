@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Account, CollectionTask, Snapshot } from '../shared/contracts'
 import type { Database } from './storage/client'
 import type { DouyinEngine } from './douyin/engine'
-import { parseLikedPage } from './douyin/parse'
+import { parseLikedPage, parseMedia } from './douyin/parse'
 import { AppError, publicError } from './errors'
 import { PageProgress, EndConfirmation, EmptyPageTraversal } from './read-recovery'
 import { collectionPolicy as policy } from './collection-policy'
@@ -46,17 +46,27 @@ export class CollectionService {
     })
     this.changed()
   }
-  async start(accountId: string, mode: CollectionTask['mode']): Promise<CollectionTask> {
+  async start(
+    accountId: string,
+    mode: CollectionTask['mode'],
+    options?: { headOnly?: boolean }
+  ): Promise<CollectionTask> {
     if (this.loop) throw new AppError('BUSY', '请先暂停或停止现有采集任务。')
     this.engine.assertAvailable?.(accountId, 'likes')
     const previous = await this.db.call('collection', { accountId })
-    if (mode === 'full' && previous?.mode === 'full' && previous.status !== 'completed')
+    const resumeModes: CollectionTask['mode'][] = options?.headOnly ? [] : [mode]
+    if (previous && resumeModes.includes(previous.mode) && previous.status !== 'completed')
       return this.control(accountId, previous.id, 'resume')
     if (mode === 'update' && previous && previous.status !== 'completed')
       return this.control(accountId, previous.id, 'resume')
     if (mode === 'incremental' && previous?.mode === 'incremental' && previous.status !== 'completed')
       return this.control(accountId, previous.id, 'resume')
-    const task = await this.db.call('startCollection', { accountId, id: randomUUID(), mode })
+    const task = await this.db.call('startCollection', {
+      accountId,
+      id: randomUUID(),
+      mode,
+      ...(options?.headOnly ? { headOnly: true } : {})
+    })
     this.launch(task)
     return task
   }
@@ -108,7 +118,153 @@ export class CollectionService {
       signal.addEventListener('abort', done, { once: true })
     })
   }
+  /** 「刷新互动数据」：只按缺失互动计数的作品逐个读取详情补齐，不重扫已完整的作品。 */
+  private async collectRefresh(initial: CollectionTask, signal: AbortSignal): Promise<void> {
+    const interval = 300
+    let task = initial,
+      retries = 0,
+      identityChecked = false,
+      steps = 0
+    const valid = () => {
+      if (signal.aborted) throw new AppError('CANCELLED', '采集已停止。')
+    }
+    while (!signal.aborted && task.status === 'running') {
+      try {
+        const target = await this.db.call('refreshMetricsNext', {
+          accountId: task.accountId,
+          taskId: task.id
+        })
+        if (!target.workId) {
+          task = await this.db.call('refreshMetricsFinish', {
+            accountId: task.accountId,
+            taskId: task.id
+          })
+          this.current = task
+          this.changed(true)
+          break
+        }
+        const workId = target.workId
+        const saved = await this.run(
+          task.accountId,
+          async (check) => {
+            const guard = () => {
+              check()
+              valid()
+            }
+            guard()
+            this.activity = 'requesting'
+            this.changed()
+            try {
+              if (!identityChecked) {
+                await this.identity(task.accountId, guard)
+                identityChecked = true
+                guard()
+              }
+              this.engine.assertAvailable?.(task.accountId, 'detail')
+              try {
+                const payload = await this.engine.request(task.accountId, 'detail', {
+                  aweme_id: workId,
+                  publish_video_strategy_type: '2',
+                  pc_client_type: '1'
+                })
+                guard()
+                const media = parseMedia(payload as Record<string, unknown>)
+                guard()
+                const work = media.work
+                const hasMetrics =
+                  work.likeCount !== undefined ||
+                  work.commentCount !== undefined ||
+                  work.collectCount !== undefined
+                return await this.db.call('refreshMetricsSave', {
+                  accountId: task.accountId,
+                  taskId: task.id,
+                  workId,
+                  ...(work.likeCount === undefined ? {} : { likeCount: work.likeCount }),
+                  ...(work.commentCount === undefined ? {} : { commentCount: work.commentCount }),
+                  ...(work.collectCount === undefined ? {} : { collectCount: work.collectCount }),
+                  skipped: !hasMetrics
+                })
+              } catch (error) {
+                // 作品已不可访问/无法取得详情：记为跳过并继续其余作品，不阻塞整批刷新。
+                if (
+                  error instanceof AppError &&
+                  ['CONTENT_UNAVAILABLE', 'WORK_UNAVAILABLE'].includes(error.code)
+                ) {
+                  guard()
+                  return await this.db.call('refreshMetricsSave', {
+                    accountId: task.accountId,
+                    taskId: task.id,
+                    workId,
+                    skipped: true
+                  })
+                }
+                throw error
+              }
+            } finally {
+              if (this.activity === 'requesting') this.activity = 'waiting'
+            }
+          },
+          true
+        )
+        retries = 0
+        task = saved
+        this.current = task
+        steps++
+        this.changed(steps % 5 === 0)
+        if (task.status === 'running') await this.wait(interval, signal)
+      } catch (error) {
+        if (signal.aborted) return
+        const detail = publicError(error)
+        if (['CANCELLED', 'ACCOUNT_CHANGED', 'CLOSING', 'TASK_CHANGED'].includes(detail.code)) return
+        const recovery = readRecovery({
+          source: 'likes',
+          code: detail.code,
+          retries,
+          baseDelay: this.timing.retry,
+          visible: this.engine.snapshot().status === 'visible'
+        })
+        if (recovery) {
+          this.activity = recovery.activity
+          this.changed()
+          if (recovery.rebuild) {
+            try {
+              await this.run(
+                task.accountId,
+                async (check) => {
+                  check()
+                  valid()
+                  this.engine.release()
+                },
+                true
+              )
+            } catch {
+              if (signal.aborted) return
+            }
+          }
+          retries++
+          await this.wait(recovery.delay, signal)
+          continue
+        }
+        try {
+          await this.db.call('updateCollection', {
+            accountId: task.accountId,
+            taskId: task.id,
+            status: 'paused',
+            reason: detail.message,
+            errorCode: detail.code
+          })
+        } catch {
+          console.error('[MyLike] Refresh paused; progress could not be updated.')
+        }
+        return
+      }
+    }
+  }
   private async collect(initial: CollectionTask, signal: AbortSignal): Promise<void> {
+    if (initial.mode === 'refresh') {
+      await this.collectRefresh(initial, signal)
+      return
+    }
     const progress = new PageProgress()
     const ending = new EndConfirmation()
     let traversal = new EmptyPageTraversal(initial.cursor)

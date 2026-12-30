@@ -15,14 +15,17 @@ import {
   Trash2,
   Copy,
   FolderInput,
-  Shuffle
+  Shuffle,
+  MessageCircle,
+  Star
 } from 'lucide-react'
-import type { Account, LocalTransfer, Work, QueueState } from '../../shared/contracts'
+import type { Account, Filter, LocalTransfer, Work, QueueState } from '../../shared/contracts'
 import type { Library } from './useLibrary'
 import { Select } from './Select'
 import { useDragSelection } from './useDragSelection'
 import { CoverArtwork } from './CoverArtwork'
 import { WorkTypeBadge } from './WorkTypeBadge'
+import { useBrand } from './brand'
 
 type Props = {
   header: ReactNode
@@ -33,6 +36,9 @@ type Props = {
   addToLocal?: () => void
   transferLocal?: (mode: LocalTransfer['mode']) => void
   exportMobileLibrary?: () => void
+  /** 抖音版：重新扫描喜欢列表以补齐点赞/评论/收藏数 */
+  refreshMetrics?: () => void
+  refreshMetricsError?: string | null
   library: Library
   account: Account | undefined
   busy: boolean
@@ -60,6 +66,8 @@ export function LibraryView({
   transferLocal,
   readOnly = false,
   exportMobileLibrary,
+  refreshMetrics,
+  refreshMetricsError,
   account,
   busy,
   mutationBusy,
@@ -76,6 +84,7 @@ export function LibraryView({
   continuePlayback,
   dismissPlayback
 }: Props) {
+  const { t, isKuaishou } = useBrand()
   const {
     search,
     type,
@@ -85,6 +94,8 @@ export function LibraryView({
     setMonth,
     sort,
     setSort,
+    order,
+    setOrder,
     page,
     querying,
     scroll,
@@ -100,6 +111,26 @@ export function LibraryView({
       : page.years
   const hasScope = !local || !!library.folderId
   const filtered = hasScope && !!(search || type !== 'all' || activeYear || month)
+  const baseSortOptions: Filter['sort'][] = readOnly
+    ? ['published', 'collected', 'likeCount', 'commentCount', 'collectCount']
+    : ['published', 'liked', 'likeCount', 'commentCount', 'collectCount']
+  const sortLabel: Record<Filter['sort'], string> = {
+    published: '按发布时间',
+    collected: '按收藏时间',
+    liked: '按点赞时间',
+    likeCount: '按点赞数',
+    commentCount: '按评论数',
+    collectCount: isKuaishou && !readOnly ? '按收藏数（快手喜欢列表不返回）' : '按收藏数'
+  }
+  const sortOptions: { value: string; label: string; disabled?: boolean }[] = baseSortOptions.map(
+    (value) => ({
+      value,
+      label: sortLabel[value],
+      ...(isKuaishou && value === 'collectCount' && !readOnly ? { disabled: true } : {})
+    })
+  )
+  const compactCount = (value: number) =>
+    value >= 10000 ? `${(value / 10000).toFixed(1).replace(/\.0$/, '')}万` : String(value)
   const connected = !!account?.lastVerifiedAt
   const dragSelection = useDragSelection(
     selection.enabled && !busy && !querying,
@@ -170,16 +201,39 @@ export function LibraryView({
                 ]}
                 onChange={(value) => setMonth(value ? Number(value) : null)}
               />
-              {!readOnly && (
-                <Select
-                  label="排序方式"
-                  value={sort}
-                  options={[
-                    { value: 'published', label: '按发布时间' },
-                    { value: 'liked', label: '按点赞时间' }
-                  ]}
-                  onChange={(value) => setSort(value === 'liked' ? 'liked' : 'published')}
-                />
+              {!local && (
+                <>
+                  <span className="sort-label" aria-hidden="true">
+                    排序
+                  </span>
+                  <Select
+                    label="排序方式"
+                    value={sort}
+                    options={sortOptions}
+                    onChange={(value) => setSort(value as Filter['sort'])}
+                  />
+                  <Select
+                    label="排序方向"
+                    value={order}
+                    options={[
+                      // 产品口径：正序 = 大到小 / 新到旧（desc）；倒序 = 小到大 / 旧到新（asc）
+                      { value: 'desc', label: '正序' },
+                      { value: 'asc', label: '倒序' }
+                    ]}
+                    onChange={(value) => setOrder(value === 'asc' ? 'asc' : 'desc')}
+                  />
+                </>
+              )}
+              {isKuaishou && refreshMetrics && (
+                <button
+                  type="button"
+                  className="metric-fetch"
+                  disabled={busy}
+                  title="通过 GraphQL 分批获取真实评论数（可停止、可续补）"
+                  onClick={refreshMetrics}
+                >
+                  获取评论数
+                </button>
               )}
             </div>
           )}
@@ -257,7 +311,7 @@ export function LibraryView({
                     disabled={!selection.ids.size || mutationBusy}
                     onClick={unlike}
                   >
-                    {readOnly ? '取消抖音收藏' : '取消抖音点赞'}
+                    {readOnly ? t('取消抖音收藏') : t('取消抖音点赞')}
                   </button>
                 )}
               </div>
@@ -265,6 +319,27 @@ export function LibraryView({
           </div>
         )}
         <div className="library-grid-area" ref={library.gridArea}>
+          {!querying &&
+            refreshMetrics &&
+            (refreshMetricsError ||
+              ((sort === 'likeCount' || sort === 'commentCount' || sort === 'collectCount') &&
+                ((page.missingMetrics ?? 0) > 0 || page.items.some((work) => work[sort] === undefined)))) && (
+              <div
+                className="library-load-error"
+                role={refreshMetricsError ? 'alert' : 'status'}
+                aria-label="互动数据提示"
+              >
+                <span>
+                  {refreshMetricsError ||
+                    (isKuaishou
+                      ? '部分作品还没有获取评论数，暂无数据的作品排在后面。'
+                      : '部分作品还没有采集互动数据，暂无数据的作品排在后面。')}
+                </span>
+                <button onClick={refreshMetrics}>
+                  {refreshMetricsError ? '重试获取评论数' : isKuaishou ? '获取评论数' : '刷新互动数据'}
+                </button>
+              </div>
+            )}
           {sort !== 'liked' && page.yearsUnavailable && !library.loadError && (
             <div className="library-load-error" role="status" aria-label="年份筛选提示">
               <span>年份筛选暂时不可用，作品仍可浏览。</span>
@@ -277,7 +352,7 @@ export function LibraryView({
             <div className="library-load-error" role="status">
               <span>有 {page.unrankedLikes} 条作品的点赞顺序待补齐，暂列在最后。</span>
               <button
-                title="从头读取抖音喜欢列表，保留已有作品"
+                title={t('从头读取抖音喜欢列表，保留已有作品')}
                 onClick={rebuildLikedOrder}
                 disabled={!rebuildLikedOrder || rebuildBusy || selection.enabled}
               >
@@ -331,8 +406,8 @@ export function LibraryView({
                         ? '作品将陆续出现在这里，采集途中也可以观看已收录的视频。'
                         : connected
                           ? `${readOnly ? '点击“向下采集”，收录收藏作品和收藏夹。' : '点击上方“向下采集”，收录喜欢的作品。'}\n采集途中也可以观看已收录的视频。`
-                          : '登录抖音后开始采集。'
-                  : '添加抖音账号后开始采集。'}
+                          : t('登录抖音后开始采集。')
+                  : t('添加抖音账号后开始采集。')}
               </p>
               {(!local || !account || filtered) && (!collection.running || filtered) && (
                 <button
@@ -364,8 +439,8 @@ export function LibraryView({
                         ? '开始同步'
                         : '开始采集'
                       : account
-                        ? '打开抖音登录'
-                        : '添加抖音账号'}
+                        ? t('打开抖音登录')
+                        : t('添加抖音账号')}
                   <ArrowRight size={16} />
                 </button>
               )}
@@ -409,6 +484,30 @@ export function LibraryView({
                             <div className="cover">
                               <CoverArtwork url={work.coverUrl} />
                               <WorkTypeBadge mediaType={work.mediaType} isLive={work.isLive} />
+                              {(work.likeCount !== undefined ||
+                                work.commentCount !== undefined ||
+                                work.collectCount !== undefined) && (
+                                <div className="work-metrics" aria-label="互动数据">
+                                  {work.likeCount !== undefined && (
+                                    <span title={`点赞 ${work.likeCount}`}>
+                                      <Heart size={11} aria-hidden="true" />
+                                      {compactCount(work.likeCount)}
+                                    </span>
+                                  )}
+                                  {work.commentCount !== undefined && (
+                                    <span title={`评论 ${work.commentCount}`}>
+                                      <MessageCircle size={11} aria-hidden="true" />
+                                      {compactCount(work.commentCount)}
+                                    </span>
+                                  )}
+                                  {work.collectCount !== undefined && (
+                                    <span title={`收藏 ${work.collectCount}`}>
+                                      <Star size={11} aria-hidden="true" />
+                                      {compactCount(work.collectCount)}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               <span className="play-hover">
                                 <Play size={24} fill="currentColor" />
                               </span>

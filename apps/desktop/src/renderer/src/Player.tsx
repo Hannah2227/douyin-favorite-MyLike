@@ -34,6 +34,7 @@ import { keyLabel, type ShortcutAction } from '../../shared/preferences'
 import { FavoriteDialog } from './FavoriteDialog'
 import { LocalLibraryDialog } from './LocalLibraryDialog'
 import { call } from './api'
+import { useBrand } from './brand'
 
 type Props = {
   playback: Playback
@@ -76,6 +77,7 @@ export function Player({
   setClean,
   exit
 }: Props) {
+  const { t, isKuaishou } = useBrand()
   const { queue, media, error, unavailable, viewer } = playback.view!,
     work = queue.work,
     scope = playback.key
@@ -121,6 +123,7 @@ export function Player({
     }
   }, [queue.accountId, work.id, libraryRevision, showDouyinActions])
   useEffect(() => {
+    if (isKuaishou) return
     let current = true
     void call(window.mylike.invoke('localStatus', { accountId: queue.accountId, workId: work.id }))
       .then((status) => {
@@ -130,7 +133,7 @@ export function Player({
     return () => {
       current = false
     }
-  }, [queue.accountId, work.id, libraryRevision])
+  }, [queue.accountId, work.id, libraryRevision, isKuaishou])
   const lastVolume = useRef(preferences.volume || 0.7)
   const hint = (id: ShortcutAction, text: string) =>
     preferences.shortcuts[id] === 'None' ? text : `${text} (${keyLabel(preferences.shortcuts[id])})`
@@ -389,7 +392,7 @@ export function Player({
     commentsButton.current?.focus()
   }
   const toggleComments = () => {
-    if (clean || !playback.isCurrent(scope)) return
+    if (clean || !playback.isCurrent(scope) || isKuaishou) return
     if (commentsOpen) {
       closeComments()
       return
@@ -878,25 +881,27 @@ export function Player({
               />
               清屏
             </label>
+            {!isKuaishou && (
+              <button
+                type="button"
+                className={inLocalLibrary ? 'local-library-control is-saved' : 'local-library-control'}
+                aria-label={inLocalLibrary ? '管理本地归类' : '加入本地库'}
+                aria-haspopup="dialog"
+                title={inLocalLibrary ? '已在本地库，管理文件夹' : '加入本地库'}
+                onClick={() => {
+                  pause()
+                  setLocalNotice('')
+                  setLocalLibraryOpen(true)
+                }}
+              >
+                <FolderOpen size={19} />
+              </button>
+            )}
             <button
               type="button"
-              className={inLocalLibrary ? 'local-library-control is-saved' : 'local-library-control'}
-              aria-label={inLocalLibrary ? '管理本地归类' : '加入本地库'}
+              aria-label={t('抖音作品链接')}
               aria-haspopup="dialog"
-              title={inLocalLibrary ? '已在本地库，管理文件夹' : '加入本地库'}
-              onClick={() => {
-                pause()
-                setLocalNotice('')
-                setLocalLibraryOpen(true)
-              }}
-            >
-              <FolderOpen size={19} />
-            </button>
-            <button
-              type="button"
-              aria-label="抖音作品链接"
-              aria-haspopup="dialog"
-              title="抖音作品链接"
+              title={t('抖音作品链接')}
               onClick={() => setWorkLinkOpen(true)}
             >
               <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -924,37 +929,41 @@ export function Player({
                 >
                   <Star size={19} fill="currentColor" />
                 </button>
-                <button
-                  type="button"
-                  className={`like-control${liked === null ? ' is-unknown' : liked ? ' is-liked' : ''}`}
-                  aria-label={liked === null ? '点赞状态未取得' : liked ? '取消当前点赞' : '点赞当前作品'}
-                  aria-pressed={liked ?? undefined}
-                  title={
-                    liked === null
-                      ? '抖音没有返回点赞状态'
-                      : liked
-                        ? hint(
-                            'unlike',
-                            preferences.confirmUnlike ? '取消当前点赞（需确认）' : '取消当前点赞'
-                          )
-                        : '点赞当前作品'
-                  }
-                  disabled={unlikeBusy || liked === null}
-                  onClick={liked ? cancelLike : like}
-                >
-                  <Heart size={19} fill="currentColor" />
-                </button>
+                {!isKuaishou && (
+                  <button
+                    type="button"
+                    className={`like-control${liked === null ? ' is-unknown' : liked ? ' is-liked' : ''}`}
+                    aria-label={liked === null ? '点赞状态未取得' : liked ? '取消当前点赞' : '点赞当前作品'}
+                    aria-pressed={liked ?? undefined}
+                    title={
+                      liked === null
+                        ? '没有返回点赞状态'
+                        : liked
+                          ? hint(
+                              'unlike',
+                              preferences.confirmUnlike ? '取消当前点赞（需确认）' : '取消当前点赞'
+                            )
+                          : '点赞当前作品'
+                    }
+                    disabled={unlikeBusy || liked === null}
+                    onClick={liked ? cancelLike : like}
+                  >
+                    <Heart size={19} fill="currentColor" />
+                  </button>
+                )}
               </>
             )}
-            <button
-              ref={commentsButton}
-              aria-label="查看评论"
-              aria-pressed={commentsOpen}
-              title={hint('original', '查看评论')}
-              onClick={toggleComments}
-            >
-              <MessageCircle size={19} />
-            </button>
+            {!isKuaishou && (
+              <button
+                ref={commentsButton}
+                aria-label="查看评论"
+                aria-pressed={commentsOpen}
+                title={hint('original', '查看评论')}
+                onClick={toggleComments}
+              >
+                <MessageCircle size={19} />
+              </button>
+            )}
             <button
               aria-label="显示播放队列"
               title={hint('queue', '播放队列')}

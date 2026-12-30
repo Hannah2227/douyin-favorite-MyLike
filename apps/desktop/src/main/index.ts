@@ -1,13 +1,16 @@
 import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, screen } from 'electron'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { resolve, join, sep, isAbsolute, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { commands, type Command } from '../shared/contracts'
+import { isPlatformId, type PlatformId } from '../shared/platform'
+import type { Theme } from '../shared/preferences'
 import { CHANNEL, CHANGED, BEFORE_QUIT, QUIT_READY } from '../shared/channels'
 import { DouyinEngine } from './douyin/engine'
 import { safeMediaUrl } from './douyin/parse'
 import { Application, themeColors } from './application'
+import { KuaishouPlatform } from './kuaishou/platform'
 import { AppError, publicError } from './errors'
 import { restoreWindowState } from './window-state'
 import { StorageLocation, StorageUnavailableError } from './storage-location'
@@ -32,9 +35,58 @@ const storage = new StorageLocation(
 app.setPath('userData', storage.anchor)
 let mainWindow: BrowserWindow | null = null
 let service: Application | null = null
+let kuaishou: KuaishouPlatform | null = null
+let activePlatform: PlatformId = 'douyin'
+let kuaishouPlayerVisible = false
+let douyinZoom = 1
 let quitting = false
 let choosingStorage = false
 let nextStorage: string | undefined
+const kuaishouDataOverride = process.env.MYLIKE_KUAISHOU_DATA
+const kuaishouDataRoot =
+  kuaishouDataOverride && isAbsolute(kuaishouDataOverride)
+    ? kuaishouDataOverride
+    : join(app.getPath('appData'), 'KuaishouFav')
+function platformFile(): string {
+  return join(app.getPath('userData'), 'platform.json')
+}
+function loadActivePlatform(): PlatformId {
+  try {
+    const raw = JSON.parse(readFileSync(platformFile(), 'utf8')) as { platform?: unknown }
+    return isPlatformId(raw?.platform) ? raw.platform : 'douyin'
+  } catch {
+    return 'douyin'
+  }
+}
+function saveActivePlatform(platform: PlatformId): void {
+  try {
+    mkdirSync(app.getPath('userData'), { recursive: true })
+    writeFileSync(platformFile(), JSON.stringify({ platform }, null, 2))
+  } catch (error) {
+    console.error('[MyLike] 平台偏好保存失败', error instanceof Error ? error.message : error)
+  }
+}
+/** 快手平台窗口外观：与抖音版 Application.applyAppearance 同口径，但主题来自快手偏好 */
+function applyKuaishouAppearance(theme: Theme, player: boolean): void {
+  const win = mainWindow
+  if (!win || win.isDestroyed()) return
+  const colors =
+    player && theme !== 'dark' ? { color: '#111113', symbolColor: '#ececf2' } : themeColors[theme]
+  win.setBackgroundColor(colors.color)
+  if (process.platform === 'win32') win.setTitleBarOverlay({ ...colors, height: 30 })
+}
+/** 把当前平台的主题与缩放应用到窗口 */
+async function syncWindowForPlatform(): Promise<void> {
+  const win = mainWindow
+  if (!win || win.isDestroyed()) return
+  if (activePlatform === 'douyin') {
+    win.webContents.setZoomFactor(douyinZoom)
+    await service?.applyAppearance()
+  } else {
+    win.webContents.setZoomFactor(kuaishou?.zoom ?? 1)
+    applyKuaishouAppearance(kuaishou?.theme ?? 'dark', kuaishouPlayerVisible)
+  }
+}
 function isUiUrl(value: string): boolean {
   try {
     const url = new URL(value)
@@ -113,6 +165,17 @@ async function bootstrap(): Promise<void> {
     if (error instanceof AppError) throw new StorageUnavailableError(directory, error.message)
     throw error
   })
+  douyinZoom = preferences.zoom
+  activePlatform = loadActivePlatform()
+  kuaishou = new KuaishouPlatform({
+    dataRoot: kuaishouDataRoot,
+    userDataDir: directory,
+    getWindow: () => mainWindow,
+    notify: changed,
+    onThemeChange: (theme) => {
+      if (activePlatform === 'kuaishou') applyKuaishouAppearance(theme, kuaishouPlayerVisible)
+    }
+  })
   const remembered = preferences.rememberWindow
     ? restoreWindowState(
         await db.call('windowState', {}),
@@ -183,7 +246,7 @@ async function bootstrap(): Promise<void> {
     }
   })
   const win = mainWindow
-  win.webContents.setZoomFactor(preferences.zoom)
+  win.webContents.setZoomFactor(activePlatform === 'kuaishou' ? (kuaishou?.zoom ?? 1) : preferences.zoom)
   if (remembered?.maximized) win.maximize()
   win.on('close', (event) => {
     if (!quitting) {
@@ -211,16 +274,48 @@ async function bootstrap(): Promise<void> {
         throw new AppError('FORBIDDEN', '此页面无权调用应用能力。')
       if (typeof command !== 'string' || !Object.hasOwn(commands, command))
         throw new AppError('INVALID_COMMAND', '不支持的操作。')
+
+      // 平台切换由统一主进程处理，不进入任一平台的数据面
+      if (command === 'platformSwitch') {
+        const parsedSwitch = commands.platformSwitch.safeParse(input)
+        if (!parsedSwitch.success) throw new AppError('INVALID_INPUT', '操作参数无效。')
+        const next = parsedSwitch.data.platform
+        if (next !== activePlatform) {
+          activePlatform = next
+          kuaishouPlayerVisible = false
+          saveActivePlatform(next)
+          await syncWindowForPlatform()
+          changed()
+        }
+        return { ok: true, data: { platform: activePlatform } }
+      }
+
+      if (activePlatform === 'kuaishou') {
+        // 快手数据面沿用旧工程的宽松入参（账号 id 为 ks-local、作品 id 非纯数字），
+        // 不套用抖音版的 UUID / 数字 ID 校验，由快手路由自行解析。
+        const result = await kuaishou!.invoke(command, input)
+        if (result.ok && command === 'snapshot')
+          return { ok: true, data: { ...(result.data as object), platform: 'kuaishou' } }
+        if (result.ok && command === 'windowPresentation') {
+          kuaishouPlayerVisible = !!(input as { player?: boolean } | undefined)?.player
+          applyKuaishouAppearance(kuaishou!.theme, kuaishouPlayerVisible)
+        }
+        return result
+      }
+
       const parsed = commands[command as Command].safeParse(input)
       if (!parsed.success) throw new AppError('INVALID_INPUT', '操作参数无效。')
       if (command === 'moveDataFolder') return { ok: true, data: await chooseStorage(win) }
-      return { ok: true, data: await service!.execute(command as Command, parsed.data) }
+      const data = await service!.execute(command as Command, parsed.data)
+      if (command === 'appPreferences') douyinZoom = (data as { zoom?: number }).zoom ?? douyinZoom
+      if (command === 'snapshot') return { ok: true, data: { ...(data as object), platform: 'douyin' } }
+      return { ok: true, data }
     } catch (error) {
       return { ok: false, error: publicError(error) }
     }
   })
   mkdirSync(app.getPath('userData'), { recursive: true })
-  await service.applyAppearance()
+  await syncWindowForPlatform()
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL)
     await win.loadURL(process.env.ELECTRON_RENDERER_URL)
   else await win.loadURL('mylike://ui/index.html')
@@ -288,7 +383,7 @@ else {
     event.preventDefault()
     quitting = true
     void flushRenderer()
-      .then(() => service?.close())
+      .then(() => Promise.allSettled([service?.close(), kuaishou?.close()]))
       .then(() => {
         if (!nextStorage) return
         storage.schedule(app.getPath('userData'), nextStorage)

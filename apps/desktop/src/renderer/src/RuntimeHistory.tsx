@@ -8,6 +8,7 @@ import {
 } from '../../shared/runtime-events'
 import { call } from './api'
 import { taskRecovery } from '../../shared/task-recovery'
+import { useBrand } from './brand'
 
 const legacyFailureLabels: Record<string, string> = {
   TIMEOUT: '请求超时',
@@ -23,7 +24,7 @@ const legacyFailureLabels: Record<string, string> = {
   BROWSER_NOT_READY: '抖音页面未加载成功',
   BROWSER_CRASHED: '抖音页面进程意外停止'
 }
-function eventMessage(event: RuntimeEvent): string {
+function eventMessage(event: RuntimeEvent, t: (text: string) => string): string {
   if (
     (event.operation === 'storage' && event.responseType === 'sqlite-error') ||
     event.code === 'FAVORITE_PAGE_SKIPPED'
@@ -33,12 +34,15 @@ function eventMessage(event: RuntimeEvent): string {
     return taskRecovery(event.code)?.message ?? '操作未完成，请稍后重试。'
   if (event.message !== '接口请求未正常结束') return event.message
   return (
-    (event.rule ? responseRuleLabels[event.rule] : legacyFailureLabels[event.code ?? '']) ??
-    `请求失败（${event.code ?? '原因未明'}）`
+    t(
+      (event.rule ? responseRuleLabels[event.rule] : legacyFailureLabels[event.code ?? '']) ??
+        `请求失败（${event.code ?? '原因未明'}）`
+    ) || `请求失败（${event.code ?? '原因未明'}）`
   )
 }
 
 export function RuntimeHistory({ accountId, revision }: { accountId: string | null; revision: unknown }) {
+  const { t } = useBrand()
   const [result, setResult] = useState<{ accountId: string; events: RuntimeEvent[]; error: string } | null>(
     null
   )
@@ -109,7 +113,7 @@ export function RuntimeHistory({ accountId, revision }: { accountId: string | nu
                   {event.kind === 'request' && event.operation
                     ? `${operationLabels[event.operation] ?? event.operation}：`
                     : ''}
-                  {eventMessage(event)}
+                  {eventMessage(event, t)}
                 </span>
                 {runtimeEventCategory(event) === 'exception' && (
                   <details className="runtime-details">

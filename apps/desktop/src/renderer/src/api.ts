@@ -1,14 +1,18 @@
 import type { EngineStatus } from '../../shared/contracts'
+import { brandText, type PlatformId } from '../../shared/platform'
 import { taskRecovery } from '../../shared/task-recovery'
 
 export type Tab = 'dashboard' | 'library' | 'favorites' | 'local' | 'tasks' | 'settings' | 'faq'
 export type Perform = (label: string, action: () => Promise<unknown>) => Promise<void>
-export const statusLabels: Record<EngineStatus, string> = {
-  stopped: '需要时会自动连接',
-  starting: '正在连接抖音',
-  ready: '抖音页面已就绪',
-  visible: '抖音窗口已打开',
-  failed: '暂时无法打开抖音页面'
+export function statusLabels(platform: PlatformId = 'douyin'): Record<EngineStatus, string> {
+  const t = (text: string) => brandText(text, platform)
+  return {
+    stopped: '需要时会自动连接',
+    starting: t('正在连接抖音'),
+    ready: t('抖音页面已就绪'),
+    visible: t('抖音窗口已打开'),
+    failed: t('暂时无法打开抖音页面')
+  }
 }
 const technicalCodes = new Set([
   'AUTH_REQUIRED',

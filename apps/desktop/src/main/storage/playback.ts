@@ -61,8 +61,12 @@ export class PlaybackStore {
       .prepare(
         'SELECT w.* FROM playback_items q JOIN works w ON w.id=q.workId WHERE q.queueId=? AND q.position=?'
       )
-      .get(queueId, index)
-    return row ? ({ ...row, isLive: !!row.isLive } as unknown as Work) : null
+      .get(queueId, index) as Record<string, unknown> | undefined
+    if (!row) return null
+    const work: Record<string, unknown> = { ...row, isLive: !!row.isLive }
+    for (const key of ['likeCount', 'commentCount', 'collectCount'])
+      if (work[key] === null || work[key] === undefined) delete work[key]
+    return work as unknown as Work
   }
   private state(row: Row): QueueState {
     const work = this.work(row.id, row.currentIndex)
@@ -87,6 +91,7 @@ export class PlaybackStore {
       accountId,
       source: source.source,
       sort: source.sort,
+      order: source.order,
       search: '',
       mediaType: 'all',
       year: null,
