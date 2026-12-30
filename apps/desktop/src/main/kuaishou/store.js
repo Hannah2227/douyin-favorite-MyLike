@@ -10,7 +10,9 @@ const EMPTY_META = {
   lastCollectAt: null,
   lastFavCollectAt: null,
   resumeCursor: '',
-  favResumeCursor: ''
+  favResumeCursor: '',
+  historyDone: false,
+  favHistoryDone: false
 }
 
 class Store {
@@ -38,9 +40,27 @@ class Store {
       this.items = []
     }
     this.byId = new Map(this.items.map((it) => [it.id, it]))
+    // 旧版本从喜欢列表采集时把接口恒为 0 的 collectCount 也存下来了，造成「喜欢」页显示 ★ 0。
+    // 喜欢列表不返回真实收藏数，只有收藏列表同步过的条目才有；清理非收藏条目的假 0。
+    let cleaned = false
+    for (const it of this.items) {
+      if (it && it.collected !== true && Object.prototype.hasOwnProperty.call(it, 'collectCount')) {
+        delete it.collectCount
+        cleaned = true
+      }
+    }
+    if (cleaned) this.save()
     try {
-      if (fs.existsSync(this.metaFile))
-        this.meta = { ...EMPTY_META, ...JSON.parse(fs.readFileSync(this.metaFile, 'utf8')) }
+      if (fs.existsSync(this.metaFile)) {
+        const raw = JSON.parse(fs.readFileSync(this.metaFile, 'utf8'))
+        this.meta = { ...EMPTY_META, ...raw }
+        // 老版本 meta 没有 historyDone 字段：当时只有在真正翻到末尾后才会把 resumeCursor 清空为 ''。
+        // 若本地已有条目且游标为空，按「历史已完成」兼容，避免点「向下采集」又从头全扫一遍。
+        if (raw && !Object.prototype.hasOwnProperty.call(raw, 'historyDone'))
+          this.meta.historyDone = !raw.resumeCursor && this.items.length > 0
+        if (raw && !Object.prototype.hasOwnProperty.call(raw, 'favHistoryDone'))
+          this.meta.favHistoryDone = !raw.favResumeCursor && this.items.some((it) => it && it.collected)
+      }
     } catch {}
   }
 
@@ -61,8 +81,10 @@ class Store {
   upsertMany(list, source = 'likes') {
     let added = 0
     let updated = 0
-    for (const it of list) {
-      if (!it || !it.id) continue
+    for (const raw of list) {
+      if (!raw || !raw.id) continue
+      // 喜欢列表的 collectCount 恒为 0（不可信），不能写入或覆盖收藏列表拿到的真实收藏数
+      const it = source === 'likes' ? (({ collectCount: _ignored, ...rest }) => rest)(raw) : raw
       const prev = this.byId.get(it.id)
       const flags =
         source === 'favorites'
@@ -128,11 +150,42 @@ class Store {
     return n
   }
 
+  /** 批量写入评论数（GraphQL 获取）；只更新本地已有条目，返回实际变化数量 */
+  setCommentCounts(counts) {
+    let changed = 0
+    for (const [id, value] of Object.entries(counts || {})) {
+      const it = this.byId.get(id)
+      if (!it) continue
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+      const next = Math.trunc(value)
+      if (it.commentCount !== next) {
+        it.commentCount = next
+        changed += 1
+      }
+    }
+    if (changed) this.save()
+    return changed
+  }
+
+  /** 记录已查询但平台没有返回评论数的条目，避免每次从头重复请求同一批缺失项 */
+  markCommentUnavailable(ids) {
+    let changed = 0
+    for (const id of ids || []) {
+      const it = this.byId.get(id)
+      if (!it || typeof it.commentCount === 'number' || it.commentUnavailable === true) continue
+      it.commentUnavailable = true
+      changed += 1
+    }
+    if (changed) this.save()
+    return changed
+  }
+
   setCollected(id, collected) {
     const it = this.byId.get(id)
     if (!it) return false
     it.collected = !!collected
     it.collectedAt = collected ? Date.now() : null
+    if (!collected) delete it.collectCount
     this.save()
     return true
   }

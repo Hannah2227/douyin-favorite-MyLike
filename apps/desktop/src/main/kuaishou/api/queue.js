@@ -1,6 +1,6 @@
 // 播放队列：复刻统一版的 QueueState 状态机（顺序 / 随机、按月范围、进度、推进、重播、关闭）
 const { randomUUID } = require('node:crypto')
-const { toWork, selectItems, publicationMonthKey } = require('./shapes')
+const { toWork, selectItems, sortItems, publicationMonthKey } = require('./shapes')
 
 const EMPTY_POSITION = { seconds: 0, slide: 0, musicSeconds: 0 }
 
@@ -53,14 +53,7 @@ class Player {
     let rows = []
     if (source && source.type === 'ids') {
       rows = (source.ids || []).map((id) => this.store.byId.get(id)).filter(Boolean)
-      const sort = source.sort || 'published'
-      rows.sort((a, b) =>
-        sort === 'collected'
-          ? (b.collectedAt || 0) - (a.collectedAt || 0)
-          : sort === 'liked'
-            ? (b.likedAt || 0) - (a.likedAt || 0)
-            : (b.publishedAt || 0) - (a.publishedAt || 0)
-      )
+      rows = sortItems(rows, source.sort || 'published', source.order || 'desc')
     } else if (source && source.type === 'filter') {
       rows = selectItems(this.store.items, source.filter || {})
     }

@@ -416,6 +416,343 @@ describe('SQLite transactions and account ownership', () => {
     expect(() => new Store(file)).toThrow()
     expect(readFileSync(file)).toEqual(bytes)
   })
+  it('separates pure head-only top updates from pure historical downward collection', () => {
+    const { store } = setup()
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      items: [item('601')],
+      cursor: '9000',
+      hasMore: true
+    })
+    // 先造一个历史 backfill 到一半的状态
+    const backfill = store.call('startCollection', { accountId: 'a', id: 'h1', mode: 'history' })
+    expect(backfill).toMatchObject({ phase: 'backfill', cursor: '9000', backfillCursor: null })
+    store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: backfill.id,
+      remoteId: 'remote-a',
+      requestCursor: '9000',
+      items: [item('602')],
+      cursor: '8500',
+      hasMore: true
+    })
+    store.call('updateCollection', { accountId: 'a', taskId: backfill.id, status: 'paused', reason: 'p' })
+    // 「更新顶部」(headOnly) 不接管历史任务、不设 backfillCursor，撞到已收录页就停
+    const top = store.call('startCollection', {
+      accountId: 'a',
+      id: 'top',
+      mode: 'incremental',
+      headOnly: true
+    })
+    expect(top).toMatchObject({ phase: 'head', cursor: '0', backfillCursor: null })
+    const topDone = store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: top.id,
+      remoteId: 'remote-a',
+      requestCursor: '0',
+      items: [item('601')],
+      cursor: '9100',
+      hasMore: true
+    })
+    expect(topDone).toMatchObject({ status: 'completed', phase: 'head' })
+    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({ cursor: '8500', hasMore: true })
+    // 「向下采集」直接从 8500 历史游标往下走，不做顶部 head
+    const down = store.call('startCollection', { accountId: 'a', id: 'down', mode: 'history' })
+    expect(down).toMatchObject({ phase: 'backfill', cursor: '8500', backfillCursor: null })
+    const page1 = store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: down.id,
+      remoteId: 'remote-a',
+      requestCursor: '8500',
+      items: [item('603')],
+      cursor: '8000',
+      hasMore: true
+    })
+    expect(page1).toMatchObject({ phase: 'backfill', cursor: '8000', status: 'running' })
+    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({ cursor: '8000', hasMore: true })
+    const done = store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: down.id,
+      remoteId: 'remote-a',
+      requestCursor: '8000',
+      items: [item('604')],
+      cursor: '0',
+      hasMore: false
+    })
+    expect(done).toMatchObject({ status: 'completed', phase: 'backfill' })
+    expect(store.call('checkpoint', { accountId: 'a' })).toEqual({ cursor: '0', hasMore: false })
+  })
+  it('fills only unranked local likes in one local pass without scanning the API list', () => {
+    const { store } = setup()
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      items: [item('501'), item('502'), item('503')],
+      cursor: '0',
+      hasMore: false
+    })
+    const order = store.call('startCollection', { accountId: 'a', id: 'partial', mode: 'order' })
+    store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: order.id,
+      remoteId: 'remote-a',
+      requestCursor: '0',
+      items: [item('501')],
+      cursor: '501',
+      hasMore: true
+    })
+    store.call('updateCollection', { accountId: 'a', taskId: order.id, status: 'paused', reason: 'p' })
+    expect(store.call('query', { ...query, sort: 'liked' }).unrankedLikes).toBe(2)
+    expect(store.call('fillUnrankedLikedOrder', { accountId: 'a' })).toEqual({ filled: 2 })
+    const sorted = store.call('query', { ...query, sort: 'liked' })
+    expect(sorted.unrankedLikes).toBe(0)
+    expect(sorted.items.map((work) => work.id)).toEqual(['501', '502', '503'])
+    expect(store.call('fillUnrankedLikedOrder', { accountId: 'a' })).toEqual({ filled: 0 })
+    expect(store.call('collection', { accountId: 'a' })).toMatchObject({
+      mode: 'order',
+      status: 'completed',
+      received: 2,
+      added: 2,
+      unrankedLikes: 0,
+      reason: '已按本地入库顺序补齐 2 条作品顺序。'
+    })
+  })
+  it('continues the same liked-order generation and positions after task replacement', () => {
+    const { store } = setup()
+    const order1 = store.call('startCollection', { accountId: 'a', id: 'o1', mode: 'order' })
+    store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: order1.id,
+      remoteId: 'remote-a',
+      requestCursor: '0',
+      items: [item('301'), item('302')],
+      cursor: '1001',
+      hasMore: true
+    })
+    store.call('updateCollection', { accountId: 'a', taskId: order1.id, status: 'paused', reason: 'p' })
+    const other = store.call('startCollection', { accountId: 'a', id: 'other', mode: 'incremental' })
+    store.call('updateCollection', { accountId: 'a', taskId: other.id, status: 'paused', reason: 'p' })
+    const order2 = store.call('startCollection', { accountId: 'a', id: 'o2', mode: 'order' })
+    expect(order2).toMatchObject({ cursor: '1001', pages: 1, received: 2, unrankedLikes: 0 })
+    store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: order2.id,
+      remoteId: 'remote-a',
+      requestCursor: '1001',
+      items: [item('303')],
+      cursor: 'c2',
+      hasMore: true
+    })
+    const after = store.call('collection', { accountId: 'a' })
+    expect(after).toMatchObject({ unrankedLikes: 0 })
+    expect(
+      store
+        .call('query', { ...query, sort: 'liked' })
+        .items.map((work) => work.id)
+        .slice(0, 3)
+    ).toEqual(['301', '302', '303'])
+  })
+  it('places locally unreturned tail works at the end on a completed order pass', () => {
+    const { store } = setup()
+    // 本地先有 2 条，接口完整一轮只返回 1 条（另一条可能是隐藏/不可见）
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      items: [item('401'), item('402')],
+      cursor: '0',
+      hasMore: false
+    })
+    const task = store.call('startCollection', { accountId: 'a', id: 'ord', mode: 'order' })
+    const done = store.call('saveCollectionPage', {
+      accountId: 'a',
+      taskId: task.id,
+      remoteId: 'remote-a',
+      requestCursor: '0',
+      items: [item('401')],
+      cursor: '0',
+      hasMore: false
+    })
+    expect(done).toMatchObject({ status: 'completed', unrankedLikes: 0 })
+    expect(
+      store
+        .call('query', { ...query, sort: 'liked' })
+        .items.map((work) => work.id)
+        .slice(0, 2)
+    ).toEqual(['401', '402'])
+  })
+  it('refreshes only works missing engagement metrics and preserves the history checkpoint', () => {
+    const { store } = setup()
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '1575990652000',
+      hasMore: false,
+      items: [
+        { ...item('201'), likeCount: 10, commentCount: 2, collectCount: 1 },
+        item('202'),
+        { ...item('203'), likeCount: 5 }
+      ]
+    })
+    const refresh = store.call('startCollection', { accountId: 'a', id: 'refresh', mode: 'refresh' })
+    expect(refresh).toMatchObject({ status: 'running', cursor: '0', refreshTotal: 2, refreshRemaining: 2 })
+    // 已完整的 201 不在目标中，只挑缺失计数的作品
+    expect(store.call('refreshMetricsNext', { accountId: 'a', taskId: refresh.id })).toEqual({
+      workId: '203'
+    })
+    const afterOne = store.call('refreshMetricsSave', {
+      accountId: 'a',
+      taskId: refresh.id,
+      workId: '203',
+      likeCount: 7,
+      commentCount: 3,
+      collectCount: 2
+    })
+    expect(afterOne).toMatchObject({
+      received: 1,
+      added: 0,
+      refreshTotal: 2,
+      refreshRemaining: 1,
+      refreshSkipped: 0
+    })
+    const updated = store
+      .call('query', { ...query, sort: 'published', limit: 100 })
+      .items.find((work) => work.id === '203')
+    expect(updated).toMatchObject({ likeCount: 7, commentCount: 3, collectCount: 2 })
+    expect(store.call('checkpoint', { accountId: 'a' })).toMatchObject({
+      cursor: '1575990652000',
+      hasMore: false
+    })
+    expect(store.call('refreshMetricsNext', { accountId: 'a', taskId: refresh.id })).toEqual({
+      workId: '202'
+    })
+    const afterSkip = store.call('refreshMetricsSave', {
+      accountId: 'a',
+      taskId: refresh.id,
+      workId: '202',
+      skipped: true
+    })
+    expect(afterSkip).toMatchObject({ received: 2, refreshRemaining: 0, refreshSkipped: 1 })
+    const done = store.call('refreshMetricsFinish', { accountId: 'a', taskId: refresh.id })
+    expect(done).toMatchObject({
+      status: 'completed',
+      added: 0,
+      reason: '互动数据刷新完成：更新 1 条，1 条暂未取得数据。'
+    })
+    // 未取得数据的作品保持缺失，且完成后可重新开始下一轮
+    const missing = store
+      .call('query', { ...query, sort: 'likeCount', limit: 100 })
+      .items.find((work) => work.id === '202')
+    expect(missing?.likeCount).toBeUndefined()
+    expect(store.call('query', { ...query, sort: 'likeCount' }).missingMetrics).toBe(1)
+  })
+  it('resumes targeted refresh progress after another task replaces it without rescanning complete works', () => {
+    const { store } = setup()
+    const items = Array.from({ length: 4 }, (_, index) => item(String(301 + index)))
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '1575990652000',
+      hasMore: false,
+      items
+    })
+    const first = store.call('startCollection', { accountId: 'a', id: 'refresh-1', mode: 'refresh' })
+    expect(first).toMatchObject({ refreshTotal: 4, refreshRemaining: 4 })
+    const target = store.call('refreshMetricsNext', { accountId: 'a', taskId: first.id }).workId
+    expect(target).toBe('304')
+    store.call('refreshMetricsSave', {
+      accountId: 'a',
+      taskId: first.id,
+      workId: target!,
+      likeCount: 11,
+      commentCount: 2,
+      collectCount: 1
+    })
+    store.call('updateCollection', { accountId: 'a', taskId: first.id, status: 'paused', reason: 'p' })
+    const other = store.call('startCollection', { accountId: 'a', id: 'other', mode: 'incremental' })
+    store.call('updateCollection', { accountId: 'a', taskId: other.id, status: 'paused', reason: 'p' })
+    expect(store.call('checkpoint', { accountId: 'a' })).toMatchObject({ cursor: '1575990652000' })
+    const resumed = store.call('startCollection', { accountId: 'a', id: 'refresh-2', mode: 'refresh' })
+    expect(resumed).toMatchObject({
+      refreshTotal: 4,
+      refreshRemaining: 3,
+      received: 1,
+      added: 0
+    })
+    // 已补齐的 304 不会再被选中
+    expect(store.call('refreshMetricsNext', { accountId: 'a', taskId: resumed.id })).toEqual({
+      workId: '303'
+    })
+  })
+  it('stores engagement metrics and orders by counts with missing values after known values', () => {
+    const { store } = setup()
+    const metric = (id: string, likeCount?: number, commentCount?: number, collectCount?: number) => ({
+      ...item(id),
+      ...(likeCount === undefined ? {} : { likeCount }),
+      ...(commentCount === undefined ? {} : { commentCount }),
+      ...(collectCount === undefined ? {} : { collectCount })
+    })
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '0',
+      hasMore: false,
+      items: [metric('101', 10, 2, 5), metric('102', 100, 0, 1), metric('103'), metric('104', 50, 3, 9)]
+    })
+    const sorted = (
+      sort: 'likeCount' | 'commentCount' | 'collectCount' | 'published',
+      order?: 'asc' | 'desc'
+    ) => store.call('query', { ...query, sort, ...(order ? { order } : {}) }).items.map((work) => work.id)
+    expect(sorted('likeCount')).toEqual(['102', '104', '101', '103'])
+    expect(sorted('commentCount')).toEqual(['104', '101', '102', '103'])
+    expect(sorted('collectCount')).toEqual(['104', '101', '102', '103'])
+    // 正序：已知计数从小到大，缺失值仍排在最后
+    expect(sorted('likeCount', 'asc')).toEqual(['101', '104', '102', '103'])
+    expect(sorted('commentCount', 'asc')).toEqual(['102', '101', '104', '103'])
+    expect(sorted('collectCount', 'asc')).toEqual(['102', '101', '104', '103'])
+    expect(sorted('published', 'asc')).toEqual(['101', '102', '103', '104'])
+    expect(sorted('published', 'desc')).toEqual(['104', '103', '102', '101'])
+    const page = store.call('query', { ...query, sort: 'likeCount' })
+    expect(page.missingMetrics).toBe(1)
+    expect(store.call('query', { ...query, sort: 'commentCount' }).missingMetrics).toBe(1)
+    expect(store.call('query', { ...query, sort: 'collectCount' }).missingMetrics).toBe(1)
+    expect(store.call('query', { ...query, sort: 'published' }).missingMetrics).toBeUndefined()
+    expect(page.items[0]).toMatchObject({ id: '102', likeCount: 100, commentCount: 0, collectCount: 1 })
+    expect('likeCount' in page.items[3]!).toBe(false)
+    // 没带互动数据的新页面不能把已保存的计数清空；带数据时覆盖
+    store.call('savePage', {
+      accountId: 'a',
+      remoteId: 'remote-a',
+      cursor: '0',
+      hasMore: false,
+      items: [item('102')]
+    })
+    expect(store.call('query', { ...query, sort: 'likeCount' }).items[0]).toMatchObject({
+      id: '102',
+      likeCount: 100,
+      commentCount: 0,
+      collectCount: 1
+    })
+    expect(
+      store.call('workMetrics', {
+        accountId: 'a',
+        workId: '102',
+        likeCount: 250,
+        commentCount: 8,
+        collectCount: 4
+      })
+    ).toEqual({ updated: true })
+    expect(store.call('query', { ...query, sort: 'likeCount' }).items[0]).toMatchObject({
+      id: '102',
+      likeCount: 250,
+      commentCount: 8,
+      collectCount: 4
+    })
+    // 没有归属关系的作品不应更新
+    expect(store.call('workMetrics', { accountId: 'a', workId: '999', likeCount: 1 })).toEqual({
+      updated: false
+    })
+  })
   it('filters local month boundaries and orders by the requested publication or collection time', () => {
     const { store } = setup(),
       now = vi.spyOn(Date, 'now').mockReturnValue(1000)

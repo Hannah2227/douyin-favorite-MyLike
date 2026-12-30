@@ -26,7 +26,7 @@ function publicationMonthKey(ms) {
 
 function toWork(it) {
   if (!it) return null
-  return {
+  const work = {
     id: it.id,
     title: it.caption || '',
     author: it.authorName || '',
@@ -35,12 +35,20 @@ function toWork(it) {
     mediaType: it.kind === 'album' ? 'gallery' : 'video',
     isLive: false
   }
+  // 快手列表直接带点赞数 / 收藏数（老数据里已有）；评论数字段列表接口暂不返回，未采集时不输出
+  for (const key of ['likeCount', 'commentCount', 'collectCount'])
+    if (typeof it[key] === 'number' && Number.isFinite(it[key]) && it[key] >= 0)
+      work[key] = Math.trunc(it[key])
+  return work
 }
 
-function toMedia(it) {
+function toMedia(it, extraVideos = []) {
   const work = toWork(it)
   if (!work) return null
-  const videos = it.videoUrl ? [it.videoUrl] : []
+  // 先用刚刷新的地址（可多个码率），最后保留旧地址兜底；播放器出错会自动换下一个候选
+  const videos = []
+  for (const url of [...(extraVideos || []), it.videoUrl])
+    if (typeof url === 'string' && url && !videos.includes(url)) videos.push(url)
   const images = (it.images || []).map((url) => ({ url, liveUrl: null }))
   return {
     work,
@@ -122,14 +130,39 @@ function matches(it, filter = {}) {
   return true
 }
 
-function sortItems(list, sort) {
+function sortItems(list, sort, order = 'desc') {
   const out = list.slice()
-  if (sort === 'collected') {
-    out.sort((a, b) => (b.collectedAt || 0) - (a.collectedAt || 0))
+  const dir = order === 'asc' ? 1 : -1
+  const metric = sort === 'likeCount' || sort === 'commentCount' || sort === 'collectCount' ? sort : null
+  if (metric) {
+    const value = (row) =>
+      typeof row[metric] === 'number' && Number.isFinite(row[metric]) ? row[metric] : null
+    out.sort((a, b) => {
+      const av = value(a),
+        bv = value(b)
+      // 无计数的条目无论正序倒序都排在最后
+      if (av === null && bv === null) return dir * ((a.publishedAt || 0) - (b.publishedAt || 0))
+      if (av === null) return 1
+      if (bv === null) return -1
+      return (
+        dir * (av - bv) ||
+        dir * ((a.publishedAt || 0) - (b.publishedAt || 0)) ||
+        dir * String(a.id).localeCompare(String(b.id))
+      )
+    })
+  } else if (sort === 'collected') {
+    out.sort(
+      (a, b) =>
+        dir * ((a.collectedAt || 0) - (b.collectedAt || 0)) ||
+        dir * ((a.publishedAt || 0) - (b.publishedAt || 0))
+    )
   } else if (sort === 'liked') {
-    out.sort((a, b) => (b.likedAt || 0) - (a.likedAt || 0) || (b.publishedAt || 0) - (a.publishedAt || 0))
+    out.sort(
+      (a, b) =>
+        dir * ((a.likedAt || 0) - (b.likedAt || 0)) || dir * ((a.publishedAt || 0) - (b.publishedAt || 0))
+    )
   } else {
-    out.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0))
+    out.sort((a, b) => dir * ((a.publishedAt || 0) - (b.publishedAt || 0)))
   }
   return out
 }
@@ -137,7 +170,8 @@ function sortItems(list, sort) {
 function selectItems(items, filter = {}) {
   return sortItems(
     items.filter((it) => matches(it, filter)),
-    filter.sort
+    filter.sort,
+    filter.order
   )
 }
 
@@ -155,10 +189,16 @@ function queryPage(items, filter = {}, offset = 0, limit = PAGE_LIMIT) {
   ].sort((a, b) => b - a)
   const safeOffset = Math.max(0, Number(offset) || 0)
   const safeLimit = Math.min(Math.max(Number(limit) || PAGE_LIMIT, 1), 120)
+  const metricSort =
+    filter.sort === 'likeCount' || filter.sort === 'commentCount' || filter.sort === 'collectCount'
+  const missingMetrics = metricSort
+    ? list.filter((it) => typeof it[filter.sort] !== 'number').length
+    : undefined
   return {
     items: list.slice(safeOffset, safeOffset + safeLimit).map(toWork),
     total: list.length,
-    years
+    years,
+    ...(missingMetrics === undefined ? {} : { missingMetrics })
   }
 }
 
@@ -265,6 +305,7 @@ module.exports = {
   MAX_LIBRARY_YEAR,
   toWork,
   toMedia,
+  sortItems,
   matches,
   selectItems,
   queryPage,

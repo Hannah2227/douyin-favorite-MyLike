@@ -9,11 +9,29 @@ import {
   parseMedia,
   parseFavoriteState,
   parseResponse,
+  parseWork,
   safeMediaUrl
 } from '../../src/main/douyin/parse'
 import { buildPageScript } from '../../src/main/douyin/page-request'
 
 describe('platform responses', () => {
+  it('captures engagement statistics when present and leaves missing or invalid fields absent', () => {
+    const work = parseWork({
+      aweme_id: '7351234567890123456',
+      desc: '作品',
+      create_time: 1_700_000_000,
+      statistics: { digg_count: '1234', comment_count: 56, collect_count: 0 }
+    })
+    expect(work).toMatchObject({ likeCount: 1234, commentCount: 56, collectCount: 0 })
+    expect('likeCount' in parseWork({ aweme_id: '7351234567890123457' })).toBe(false)
+    const invalid = parseWork({
+      aweme_id: '7351234567890123458',
+      statistics: { digg_count: -1, comment_count: 'abc', collect_count: 12.5 }
+    })
+    expect('likeCount' in invalid).toBe(false)
+    expect('commentCount' in invalid).toBe(false)
+    expect('collectCount' in invalid).toBe(false)
+  })
   it('prefers animated comment attachments and preserves safe alternate sources', () => {
     const origin = 'https://p3.douyinpic.com/photo.webp'
     const alternate = 'https://p9.douyinpic.com/photo.webp'

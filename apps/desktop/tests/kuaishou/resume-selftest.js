@@ -277,6 +277,46 @@ ok('两段式：update 遇到未完成任务等同继续（与抖音版一致）
   assert.strictEqual(done.pages, 6, '页数接着累加，整轮正好 6 页')
 })
 
+ok('按钮分工：向下采集只走历史游标，更新顶部只查顶部、不动历史断点', async () => {
+  const pages = {
+    '': { items: [item('top-old')], next: 'h1' },
+    deep1: { items: [item('deep-a')], next: 'deep2' },
+    deep2: { items: [item('deep-b')], next: '' }
+  }
+  const engine = fakeEngine({ pages })
+  const { router, store } = await boot(engine, ['top-old'])
+  store.meta.resumeCursor = 'deep1'
+  store.saveMeta()
+
+  // 1. 向下采集：直接从 deep1 开始，不先访问顶部 ''
+  await router.invoke('collectionAction', { source: 'likes', action: 'down' })
+  const downDone = await waitIdle(router)
+  assert.strictEqual(engine.calls[0].startCursor, 'deep1', '向下采集必须直接以历史游标发起')
+  assert.strictEqual(downDone.status, 'completed')
+  assert.strictEqual(downDone.added, 2, '向下采集只从断点往后采到 2 条')
+  assert.strictEqual(store.meta.resumeCursor, '', '翻到底后清空历史游标')
+
+  // 2. 已到末尾后再点向下采集：直接收工，不去更新顶部
+  const callsBefore = engine.calls.length
+  await router.invoke('collectionAction', { source: 'likes', action: 'down' })
+  const noop = await waitIdle(router)
+  assert.strictEqual(engine.calls.length, callsBefore, '历史到底后不应发起任何接口采集')
+  assert.strictEqual(noop.status, 'completed')
+  assert.ok(String(noop.reason).includes('历史已经采集到底'), JSON.stringify(noop))
+
+  // 3. 更新顶部：从 '' 检查到整页已收录就停，绝不转入 deep1 历史游标
+  store.meta.resumeCursor = 'deep1'
+  store.saveMeta()
+  const callsBeforeTop = engine.calls.length
+  await router.invoke('collectionAction', { source: 'likes', action: 'top' })
+  const topDone = await waitIdle(router)
+  assert.strictEqual(engine.calls.length, callsBeforeTop + 1, '顶部一页已收录应只翻 1 页')
+  assert.strictEqual(engine.calls[callsBeforeTop].startCursor, '')
+  assert.strictEqual(topDone.status, 'completed')
+  assert.strictEqual(topDone.phase, 'head')
+  assert.strictEqual(store.meta.resumeCursor, 'deep1', '更新顶部不能改动历史断点')
+})
+
 ;(async () => {
   await Promise.all(pending)
   const failed = results.filter((r) => r[0] === 'FAIL')

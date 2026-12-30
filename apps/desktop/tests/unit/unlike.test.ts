@@ -586,7 +586,9 @@ it('migrates a v6 library preserving prior unlike history, with a consistent v6 
   store.call('close', undefined)
   const old = new DatabaseSync(file)
   dropFavoriteExtensions(old)
-  old.exec('ALTER TABLE unlike_tasks DROP COLUMN source; PRAGMA user_version=6;')
+  old.exec(
+    'ALTER TABLE unlike_tasks DROP COLUMN source; ALTER TABLE works DROP COLUMN likeCount; ALTER TABLE works DROP COLUMN commentCount; ALTER TABLE works DROP COLUMN collectCount; PRAGMA user_version=6;'
+  )
   old.close()
   const reopened = new Store(file)
   stores.push(reopened)

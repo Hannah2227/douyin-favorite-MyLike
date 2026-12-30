@@ -82,6 +82,16 @@ export function numericId(value: unknown): string {
   if (!/^\d{1,30}$/.test(id)) throw new AppError('INVALID_RESPONSE', '平台返回了无效的作品标识或分页游标。')
   return id
 }
+/** 互动计数：只接受非负安全整数（含 JSONbig 以字符串形式返回的大整数），缺失或非法时返回 undefined */
+function metric(value: unknown): number | undefined {
+  const parsed =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && /^\d{1,16}$/.test(value.trim())
+        ? Number(value)
+        : NaN
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
+}
 
 export function parseResponse(body: string, status: number, context: ResponseContext = {}): Obj {
   if (body.length > 16 * 1024 * 1024)
@@ -280,6 +290,11 @@ export function parseWork(value: unknown): Work {
     video = object(data.video),
     author = object(data.author)
   const images = Array.isArray(data.images) ? data.images : []
+  // 喜欢列表与作品详情通常都带 statistics；缺失时保持未采集（undefined），不要伪造成 0
+  const statistics = object(data.statistics)
+  const likeCount = metric(statistics.digg_count)
+  const commentCount = metric(statistics.comment_count)
+  const collectCount = metric(statistics.collect_count)
   return {
     id: numericId(data.aweme_id),
     title: text(data.desc).slice(0, 20_000),
@@ -288,7 +303,10 @@ export function parseWork(value: unknown): Work {
     coverUrl:
       first(video.cover?.url_list) ?? first(video.origin_cover?.url_list) ?? first(images[0]?.url_list),
     mediaType: images.length ? 'gallery' : 'video',
-    isLive: images.some((image: unknown) => !!(object(image).video || object(image).live_image))
+    isLive: images.some((image: unknown) => !!(object(image).video || object(image).live_image)),
+    ...(likeCount === undefined ? {} : { likeCount }),
+    ...(commentCount === undefined ? {} : { commentCount }),
+    ...(collectCount === undefined ? {} : { collectCount })
   }
 }
 export function parseLikedPage(

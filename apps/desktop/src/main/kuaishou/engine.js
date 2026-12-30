@@ -19,6 +19,25 @@ class KuaishouEngine {
     this.attached = false
     this.busy = false
     this.userId = ''
+    this.loadingPage = null
+  }
+
+  // 保证隐藏窗口已处于快手页面：页面上下文里的 fetch 会带上页面生成的 did 等 Cookie，
+  // 全新分区直接走主进程 session.fetch 容易被 GraphQL 判为 Need captcha。
+  async ensureKuaishouPage(hintUrl) {
+    const win = await this.ensureWindow()
+    if (/^https:\/\/(www\.)?kuaishou\.com\//.test(win.webContents.getURL())) return win
+    if (!this.loadingPage)
+      this.loadingPage = (async () => {
+        try {
+          await win.loadURL(hintUrl)
+        } catch {}
+        await sleep(2200)
+      })().finally(() => {
+        this.loadingPage = null
+      })
+    await this.loadingPage
+    return win
   }
 
   // 读取主页上的昵称与头像，用于账号展示与「核验登录」
@@ -192,6 +211,136 @@ class KuaishouEngine {
       this.emit('signature-retry', { apiPath, attempt: attempt + 1 })
     }
     throw new Error(`未能捕获 ${apiPath} 的签名请求`)
+  }
+
+  // 播放地址刷新：旧 URL 的 CDN 节点域名会失效（ERR_NAME_NOT_RESOLVED）。
+  // 直接在主进程用会话自带 cookie 调 GraphQL visionVideoDetail，取当前有效的 manifest 地址；
+  // 不需要加载页面，实测约 0.2–0.4 秒，未登录也能取公开作品。
+  async fetchVideoSources(photoId) {
+    const id = typeof photoId === 'string' ? photoId : ''
+    if (!/^[A-Za-z0-9]{6,40}$/.test(id)) return []
+    const query = `query visionVideoDetail($photoId: String, $page: String) {
+      visionVideoDetail(photoId: $photoId, page: $page) {
+        photo {
+          id
+          photoUrl
+          manifest { adaptationSet { representation { url height width } } }
+        }
+      }
+    }`
+    const win = await this.ensureKuaishouPage(
+      `https://www.kuaishou.com/short-video/${encodeURIComponent(id)}`
+    )
+    let timer = null
+    let raw
+    try {
+      raw = await Promise.race([
+        win.webContents.executeJavaScript(`(async () => {
+          try {
+            const r = await fetch('https://www.kuaishou.com/graphql', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              credentials: 'include',
+              body: JSON.stringify({ query: ${JSON.stringify(query)}, variables: { photoId: ${JSON.stringify(id)}, page: 'detail' } })
+            })
+            return { status: r.status, text: await r.text() }
+          } catch (e) { return { status: 0, text: '', error: String(e) } }
+        })()`),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('快手视频详情接口响应超时')), 4500)
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    if (!raw || raw.status !== 200) throw new Error(`快手视频详情接口返回 ${raw?.status || '网络错误'}`)
+    let parsed = null
+    try {
+      parsed = JSON.parse(raw.text)
+    } catch {
+      throw new Error('快手视频详情接口返回了无法解析的内容')
+    }
+    if (Array.isArray(parsed.errors) && parsed.errors.length)
+      throw new Error(parsed.errors[0].message || '快手视频详情接口拒绝了请求')
+    const photo = parsed.data && parsed.data.visionVideoDetail && parsed.data.visionVideoDetail.photo
+    if (!photo || photo.id !== id) return []
+    const manifest = typeof photo.manifest === 'string' ? JSON.parse(photo.manifest) : photo.manifest || {}
+    const urls = (manifest.adaptationSet || [])
+      .flatMap((a) => a.representation || [])
+      .filter((rep) => typeof rep.url === 'string' && rep.url)
+      .sort((a, b) => (b.height || 0) - (a.height || 0))
+      .map((rep) => rep.url)
+    if (typeof photo.photoUrl === 'string' && photo.photoUrl) urls.push(photo.photoUrl)
+    const out = []
+    for (const url of urls) {
+      try {
+        const parsedUrl = new URL(url)
+        if (
+          parsedUrl.protocol === 'https:' &&
+          !parsedUrl.username &&
+          !parsedUrl.password &&
+          !parsedUrl.port &&
+          /(^|\.)(ndcimgs\.com|kwaicdn\.com|kwimgs\.com|yximgs\.com|kuaishou\.com|gifshow\.com)$/i.test(
+            parsedUrl.hostname
+          ) &&
+          !out.includes(parsedUrl.href)
+        )
+          out.push(parsedUrl.href)
+      } catch {}
+    }
+    return out
+  }
+
+  // 批量获取真实评论数：快手网页 GraphQL 的 visionCommentList（公开只读），
+  // 单次请求可用别名合并多条作品；返回 commentCountV2（commentCount 字段已置 null）。
+  async fetchCommentCounts(ids) {
+    const list = [...new Set((ids || []).filter((id) => typeof id === 'string' && id))]
+    if (!list.length) return {}
+    const win = await this.ensureWindow()
+    const current = win.webContents.getURL()
+    if (!/^https:\/\/(www\.)?kuaishou\.com\//.test(current)) {
+      await win.loadURL(`https://www.kuaishou.com/short-video/${encodeURIComponent(list[0])}`)
+      await sleep(2500)
+    }
+    const alias = list
+      .map(
+        (id, index) =>
+          `p${index}: visionCommentList(photoId: ${JSON.stringify(id)}, pcursor: "") { commentCount commentCountV2 }`
+      )
+      .join('\n')
+    const query = `query CommentCounts {\n${alias}\n}`
+    const raw = await win.webContents.executeJavaScript(`(async () => {
+      try {
+        const r = await fetch('https://www.kuaishou.com/graphql', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ query: ${JSON.stringify(query)} })
+        })
+        return { status: r.status, text: await r.text() }
+      } catch (e) { return { status: 0, text: '', error: String(e) } }
+    })()`)
+    if (raw.status !== 200) throw new Error(`快手评论数接口返回 ${raw.status || '网络错误'}`)
+    let parsed = null
+    try {
+      parsed = JSON.parse(raw.text)
+    } catch {
+      throw new Error('快手评论数接口返回了无法解析的内容')
+    }
+    if (Array.isArray(parsed.errors) && parsed.errors.length)
+      throw new Error(parsed.errors[0].message || '快手评论数接口拒绝了请求')
+    const data = (parsed && parsed.data) || {}
+    const out = {}
+    list.forEach((id, index) => {
+      const row = data['p' + index]
+      if (!row) return
+      const value =
+        typeof row.commentCountV2 === 'number' && Number.isFinite(row.commentCountV2)
+          ? row.commentCountV2
+          : row.commentCount
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) out[id] = Math.trunc(value)
+    })
+    return out
   }
 
   async callApi(url, body) {

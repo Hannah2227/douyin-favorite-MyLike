@@ -768,6 +768,88 @@ h1 {
   padding: 0 10px;
   max-width: 125px;
 }
+.sort-label {
+  margin-left: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.filter-bar > .metric-fetch {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--soft);
+  color: var(--text);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.filter-bar > .metric-fetch:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.collection-progress {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 24px 9px;
+  border-bottom: 1px solid var(--line);
+  background: var(--soft);
+  font-size: 12px;
+}
+.collection-progress-copy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+.collection-progress-copy strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.collection-progress-copy span {
+  color: var(--muted);
+}
+.collection-progress-track {
+  flex: 1;
+  min-width: 120px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+  position: relative;
+}
+.collection-progress-track > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.collection-progress-track.is-indeterminate > i {
+  width: 35%;
+  animation: collection-progress-slide 1.4s ease-in-out infinite;
+}
+@keyframes collection-progress-slide {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .collection-progress-track.is-indeterminate > i {
+    animation: none;
+    width: 100%;
+  }
+  .collection-progress-copy .spin {
+    animation: none;
+  }
+}
 .sidebar-account-area {
   margin-top: auto;
 }
@@ -969,6 +1051,29 @@ h1 {
   border-radius: 6px;
   display: grid;
   place-items: center;
+}
+.work-metrics {
+  position: absolute;
+  right: 8px;
+  bottom: 9px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: #080b13a3;
+  backdrop-filter: blur(10px);
+  border: 1px solid #ffffff16;
+  color: #fff;
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
+.work-metrics span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
 }
 .play-hover {
   position: absolute;

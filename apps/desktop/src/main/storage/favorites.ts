@@ -147,10 +147,23 @@ export class FavoritesStore {
       const work = input.work
       this.db
         .prepare(
-          `INSERT INTO works VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-        title=excluded.title,author=excluded.author,publishedAt=excluded.publishedAt,coverUrl=excluded.coverUrl,mediaType=excluded.mediaType,isLive=excluded.isLive`
+          `INSERT INTO works (id,title,author,publishedAt,coverUrl,mediaType,isLive,likeCount,commentCount,collectCount)
+           VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+        title=excluded.title,author=excluded.author,publishedAt=excluded.publishedAt,coverUrl=excluded.coverUrl,mediaType=excluded.mediaType,isLive=excluded.isLive,
+        likeCount=COALESCE(excluded.likeCount,works.likeCount),commentCount=COALESCE(excluded.commentCount,works.commentCount),collectCount=COALESCE(excluded.collectCount,works.collectCount)`
         )
-        .run(work.id, work.title, work.author, work.publishedAt, work.coverUrl, work.mediaType, +work.isLive)
+        .run(
+          work.id,
+          work.title,
+          work.author,
+          work.publishedAt,
+          work.coverUrl,
+          work.mediaType,
+          +work.isLive,
+          work.likeCount ?? null,
+          work.commentCount ?? null,
+          work.collectCount ?? null
+        )
       this.db
         .prepare('INSERT OR IGNORE INTO saved_items VALUES(?,?,?)')
         .run(input.accountId, work.id, Date.now())
@@ -339,9 +352,22 @@ export class FavoritesStore {
   private writeWork(accountId: string, work: Work): number {
     this.db
       .prepare(
-        'INSERT INTO works VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,author=excluded.author,publishedAt=excluded.publishedAt,coverUrl=excluded.coverUrl,mediaType=excluded.mediaType,isLive=excluded.isLive'
+        `INSERT INTO works (id,title,author,publishedAt,coverUrl,mediaType,isLive,likeCount,commentCount,collectCount)
+         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,author=excluded.author,publishedAt=excluded.publishedAt,coverUrl=excluded.coverUrl,mediaType=excluded.mediaType,isLive=excluded.isLive,
+         likeCount=COALESCE(excluded.likeCount,works.likeCount),commentCount=COALESCE(excluded.commentCount,works.commentCount),collectCount=COALESCE(excluded.collectCount,works.collectCount)`
       )
-      .run(work.id, work.title, work.author, work.publishedAt, work.coverUrl, work.mediaType, +work.isLive)
+      .run(
+        work.id,
+        work.title,
+        work.author,
+        work.publishedAt,
+        work.coverUrl,
+        work.mediaType,
+        +work.isLive,
+        work.likeCount ?? null,
+        work.commentCount ?? null,
+        work.collectCount ?? null
+      )
     return Number(
       this.db.prepare('INSERT OR IGNORE INTO saved_items VALUES(?,?,?)').run(accountId, work.id, Date.now())
         .changes

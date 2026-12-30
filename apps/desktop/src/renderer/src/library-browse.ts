@@ -13,7 +13,8 @@ export function readBrowse(key: string, accountId: string | null, source?: 'favo
     mediaType: 'all',
     year: null,
     month: null,
-    sort: 'published'
+    sort: 'published',
+    order: 'desc'
   }
   const number = (value: unknown, fallback: number, min: number, max: number) =>
     typeof value === 'number' && Number.isFinite(value)

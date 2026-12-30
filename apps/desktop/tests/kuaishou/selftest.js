@@ -115,6 +115,71 @@ ok('存储：去重合并、按 ID 更新、取消点赞标记', () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
+ok('存储：喜欢列表不写入/覆盖收藏数，旧数据里的假 0 会被清理', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ksfav-'))
+  const s = new Store(path.join(dir, 'data'))
+  s.upsertMany([parseFeed(liveFeed)], 'likes')
+  const liked = s.byId.get('photo1')
+  assert.strictEqual('collectCount' in liked, false, '喜欢列表的 collectCount 不应落盘')
+  assert.strictEqual(liked.likeCount, 100, '点赞数仍正常保留')
+  const favFeed = { ...liveFeed, photo: { ...liveFeed.photo, collectCount: 260, likeCount: 120 } }
+  s.upsertMany([parseFeed(favFeed)], 'favorites')
+  assert.strictEqual(s.byId.get('photo1').collectCount, 260)
+  // 再次从喜欢列表刷到同一条（collectCount 会回到 0），不能覆盖收藏列表拿到的真实收藏数
+  s.upsertMany([parseFeed(liveFeed)], 'likes')
+  assert.strictEqual(s.byId.get('photo1').collectCount, 260)
+  assert.strictEqual(s.byId.get('photo1').collected, true)
+  s.save()
+  // 旧数据：非收藏条目带 collectCount:0，加载时自动清理并落盘；收藏条目保留
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'items.json'), 'utf8'))
+  const old = raw.filter((it) => it.id === 'photo1')
+  old.push({
+    id: 'old1',
+    caption: 'c',
+    authorName: 'a',
+    kind: 'video',
+    publishedAt: 1,
+    liked: true,
+    collected: false,
+    collectCount: 0
+  })
+  old.push({
+    id: 'oldfav',
+    caption: 'c',
+    authorName: 'a',
+    kind: 'video',
+    publishedAt: 1,
+    collected: true,
+    collectCount: 7
+  })
+  fs.writeFileSync(path.join(dir, 'data', 'items.json'), JSON.stringify(old))
+  const s2 = new Store(path.join(dir, 'data'))
+  assert.strictEqual('collectCount' in s2.byId.get('old1'), false)
+  assert.strictEqual(s2.byId.get('oldfav').collectCount, 7)
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'items.json'), 'utf8'))
+  assert.strictEqual('collectCount' in persisted.find((it) => it.id === 'old1'), false)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+ok('存储：批量写入评论数并落盘（只更新已有条目）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ksfav-'))
+  const s = new Store(path.join(dir, 'data'))
+  s.upsertMany([parseFeed(liveFeed)], 'likes')
+  assert.strictEqual(s.setCommentCounts({ photo1: 10879, unknown: 9, bad: -1 }), 1)
+  assert.strictEqual(s.byId.get('photo1').commentCount, 10879)
+  assert.strictEqual(s.byId.has('unknown'), false)
+  assert.strictEqual(s.markCommentUnavailable(['photo1', 'photo2']), 0)
+  const s2 = new Store(path.join(dir, 'data'))
+  assert.strictEqual(s2.byId.get('photo1').commentCount, 10879)
+  // 没有评论数的条目可标记为已查询且不覆盖已有计数
+  s2.upsertMany([parseFeed(albumFeed)], 'likes')
+  assert.strictEqual(s2.markCommentUnavailable(['album1', 'album1']), 1)
+  assert.strictEqual(s2.byId.get('album1').commentUnavailable, true)
+  const s3 = new Store(path.join(dir, 'data'))
+  assert.strictEqual(s3.byId.get('album1').commentUnavailable, true)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 ok('存储：损坏文件不致命，会自动备份', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ksfav-'))
   fs.mkdirSync(path.join(dir, 'data'), { recursive: true })
@@ -363,6 +428,72 @@ ok('总览（新版契约）：月份、作者榜、往年今日与随机播放�
   assert.strictEqual(queueMonths.total, 5)
   assert.strictEqual(queueMonths.months.length, 5)
   assert.deepStrictEqual(queueMonths.months[0], { key: 202301, count: 1 })
+})
+
+ok('查询（互动数据）：按点赞数 / 评论数 / 收藏数排序，缺失值排最后', () => {
+  const at = (y, m, d) => new Date(y, m - 1, d).getTime()
+  const items = [
+    {
+      id: 'a',
+      caption: 'a',
+      authorName: '甲',
+      kind: 'video',
+      publishedAt: at(2024, 1, 1),
+      liked: true,
+      likeCount: 12,
+      commentCount: 2,
+      collectCount: 5
+    },
+    {
+      id: 'b',
+      caption: 'b',
+      authorName: '乙',
+      kind: 'video',
+      publishedAt: at(2024, 2, 1),
+      liked: true,
+      likeCount: 300,
+      commentCount: 0,
+      collectCount: 1
+    },
+    {
+      id: 'c',
+      caption: 'c',
+      authorName: '丙',
+      kind: 'album',
+      publishedAt: at(2024, 3, 1),
+      liked: true,
+      collectCount: 0
+    },
+    {
+      id: 'd',
+      caption: 'd',
+      authorName: '丁',
+      kind: 'video',
+      publishedAt: at(2024, 4, 1),
+      liked: true,
+      likeCount: 80,
+      commentCount: 9,
+      collectCount: 30
+    }
+  ]
+  const ids = (sort, order) =>
+    queryPage(items, { source: 'likes', sort, ...(order ? { order } : {}) }, 0, 60).items.map((w) => w.id)
+  assert.deepStrictEqual(ids('likeCount'), ['b', 'd', 'a', 'c'])
+  assert.deepStrictEqual(ids('commentCount'), ['d', 'a', 'b', 'c'])
+  assert.deepStrictEqual(ids('collectCount'), ['d', 'a', 'b', 'c'])
+  // 正序：从小到大，缺失值仍排最后
+  assert.deepStrictEqual(ids('likeCount', 'asc'), ['a', 'd', 'b', 'c'])
+  assert.deepStrictEqual(ids('commentCount', 'asc'), ['b', 'a', 'd', 'c'])
+  assert.deepStrictEqual(ids('collectCount', 'asc'), ['c', 'b', 'a', 'd'])
+  assert.deepStrictEqual(ids('published', 'asc'), ['a', 'b', 'c', 'd'])
+  assert.deepStrictEqual(ids('published', 'desc'), ['d', 'c', 'b', 'a'])
+  const first = queryPage(items, { source: 'likes', sort: 'likeCount' }, 0, 60).items[0]
+  assert.strictEqual(first.likeCount, 300)
+  assert.strictEqual(first.commentCount, 0)
+  assert.strictEqual(first.collectCount, 1)
+  const missing = queryPage(items, { source: 'likes' }, 0, 60).items.find((w) => w.id === 'c')
+  assert.strictEqual('likeCount' in missing, false)
+  assert.strictEqual('commentCount' in missing, false)
 })
 
 const failed = results.filter((r) => r[0] === 'FAIL')

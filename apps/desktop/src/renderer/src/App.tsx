@@ -1,7 +1,7 @@
 import { CollectionActions } from './CollectionActions'
 import { FavoritesPanel, useFavoriteFolders } from './FavoritesPanel'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { X } from 'lucide-react'
+import { LoaderCircle, X } from 'lucide-react'
 import type { LocalTransfer, PlaybackScope, QueueCreate, Snapshot, Work } from '../../shared/contracts'
 import { MAX_BATCH_SIZE } from '../../shared/contracts'
 import { brandText, platformMeta, type PlatformId } from '../../shared/platform'
@@ -99,6 +99,7 @@ function MainApp({
   } | null>(null)
   const [unlikeTarget, setUnlikeTarget] = useState<UnlikeTarget | null>(null)
   const [playerUnlike, setPlayerUnlike] = useState<{ taskId: string; target: UnlikeTarget } | null>(null)
+  const [refreshMetricsOpen, setRefreshMetricsOpen] = useState(false)
   const [skipUnlikeConfirmation, setSkipUnlikeConfirmation] = useState(false)
   const [shuffleTarget, setShuffleTarget] = useState<ShuffleTarget | null>(null)
   const snapshotSequence = useRef(0)
@@ -161,6 +162,102 @@ function MainApp({
     snapshot?.favoritesUpdate?.status === 'running' ||
     !!snapshot?.favoritesActivity
   const unliking = snapshot?.unlike?.status === 'running'
+  const runningCollection = snapshot?.collection?.status === 'running' ? snapshot.collection : null
+  const runningFavorites =
+    snapshot?.favorites?.status === 'running'
+      ? snapshot.favorites
+      : snapshot?.favoritesUpdate?.status === 'running'
+        ? snapshot.favoritesUpdate
+        : null
+  const progressActive = !!runningCollection || !!runningFavorites
+  const [collectionTotals, setCollectionTotals] = useState<{
+    accountId: string
+    total: number
+    likes: number
+    favorites: number
+  } | null>(null)
+  useEffect(() => {
+    if (!accountId || !progressActive) return
+    let current = true
+    void call(window.mylike.invoke('libraryOverview', { accountId })).then(
+      (data) => {
+        if (current)
+          setCollectionTotals({
+            accountId,
+            total: data.total,
+            likes: data.likes,
+            favorites: data.favorites
+          })
+      },
+      () => {}
+    )
+    return () => {
+      current = false
+    }
+  }, [accountId, progressActive])
+  const progress = (() => {
+    if (runningCollection) {
+      const fullScan =
+        runningCollection.mode === 'full' ||
+        runningCollection.mode === 'order' ||
+        runningCollection.mode === 'refresh'
+      const refreshing = fullScan
+      const historyScan = runningCollection.mode === 'history'
+      // 补齐顺序：红条与百分比跟随实际翻页（每页都会动）；同时单列「待补顺序」条数（翻到缺失项所在页才下降）。
+      // 红条不再绑定待补数——已排序区页会连续翻过，绑定它会让进度条长时间看起来像卡死。
+      const orderRemaining =
+        !isKuaishou &&
+        (runningCollection.mode === 'order' || runningCollection.mode === 'full') &&
+        typeof runningCollection.unrankedLikes === 'number'
+          ? runningCollection.unrankedLikes
+          : null
+      let total: number | null = null
+      if (refreshing) {
+        if (isKuaishou) total = runningCollection.received + (snapshot?.metricsPending ?? 0)
+        else if (runningCollection.mode === 'refresh') total = runningCollection.refreshTotal ?? null
+        else if (collectionTotals?.accountId === accountId) total = collectionTotals.likes
+      } else if (historyScan && !isKuaishou) {
+        // 向下采集（history）：Y 取账号当前喜欢总数，进度条显示已检查 X / Y 条与百分比。
+        if (collectionTotals?.accountId === accountId && collectionTotals.likes > 0)
+          total = collectionTotals.likes
+      }
+      const doneCount = runningCollection.received
+      const percent =
+        total && total > 0 ? Math.min(99, Math.max(0, Math.round((doneCount / total) * 100))) : null
+      const checkedLabel = isKuaishou ? '已处理' : '已检查'
+      const pageUnit = isKuaishou && refreshing ? '批' : '页'
+      const refreshSkipped =
+        runningCollection.mode === 'refresh' ? (runningCollection.refreshSkipped ?? 0) : 0
+      const detail =
+        orderRemaining !== null && total && total > 0
+          ? `${checkedLabel} ${Math.min(runningCollection.received, total)} / ${total} 条 · 待补顺序 ${orderRemaining} 条 · 第 ${runningCollection.pages} 页 · ${percent}%`
+          : runningCollection.mode === 'refresh' && total && total > 0
+            ? `${checkedLabel} ${Math.min(runningCollection.received, total)} / ${total} 条${refreshSkipped > 0 ? ` · 已跳过 ${refreshSkipped} 条` : ''} · ${percent}%`
+            : total && total > 0
+              ? `${checkedLabel} ${Math.min(runningCollection.received, total)} / ${total} 条 · 第 ${runningCollection.pages} ${pageUnit} · ${percent}%`
+              : historyScan && !isKuaishou
+                ? `已检查 ${runningCollection.received} 条 · 第 ${runningCollection.pages} ${pageUnit}`
+                : `已处理 ${runningCollection.received} 条 · 第 ${runningCollection.pages} ${pageUnit}`
+      return {
+        title: refreshing
+          ? isKuaishou
+            ? '正在获取快手评论数'
+            : runningCollection.mode === 'refresh'
+              ? '正在刷新互动数据'
+              : '正在补齐点赞顺序'
+          : '正在采集喜欢列表',
+        detail,
+        percent
+      }
+    }
+    if (runningFavorites)
+      return {
+        title: '正在同步收藏',
+        detail: `已处理 ${runningFavorites.received} 条 · 第 ${runningFavorites.pages} 页`,
+        percent: null
+      }
+    return null
+  })()
   const busy = !!operation || !!snapshot?.busy || collecting || unliking
   const refresh = useCallback(async () => {
     const seq = ++snapshotSequence.current
@@ -292,6 +389,7 @@ function MainApp({
             type: 'ids',
             ids: [...library.selection.ids],
             sort: library.sort,
+            order: library.order,
             source: tab === 'favorites' ? 'favorites' : tab === 'local' ? 'local' : 'likes'
           }
         : { type: 'filter', filter: library.filter }
@@ -412,6 +510,27 @@ function MainApp({
           <div className="window-bar">
             <span className="window-drag-space" />
           </div>
+          {progress && (
+            <div className="collection-progress" role="status" aria-live="polite">
+              <div className="collection-progress-copy">
+                <strong>
+                  <LoaderCircle size={14} className="spin" aria-hidden="true" />
+                  {progress.title}
+                </strong>
+                <span>{progress.detail}</span>
+              </div>
+              <div
+                className={`collection-progress-track${progress.percent === null ? ' is-indeterminate' : ''}`}
+                role="progressbar"
+                aria-label={`${progress.title}进度`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress.percent ?? undefined}
+              >
+                <i style={progress.percent === null ? undefined : { width: `${progress.percent}%` }} />
+              </div>
+            </div>
+          )}
           {!libraryTab && heading}
           {tab === 'dashboard' && (
             <Dashboard
@@ -455,6 +574,15 @@ function MainApp({
               rebuildBusy={busy}
               local={tab === 'local'}
               readOnly={tab !== 'library'}
+              refreshMetrics={
+                accountId &&
+                (isKuaishou
+                  ? (tab === 'library' || tab === 'favorites') && (snapshot?.metricsPending ?? 0) > 0
+                  : tab === 'library')
+                  ? () => setRefreshMetricsOpen(true)
+                  : undefined
+              }
+              refreshMetricsError={isKuaishou ? (snapshot?.metricsError ?? null) : null}
               exportMobileLibrary={
                 accountId && tab !== 'local' && !isKuaishou
                   ? () =>
@@ -702,6 +830,31 @@ function MainApp({
             {error && (
               <p className="task-error" role="alert">
                 {error}
+              </p>
+            )}
+          </ConfirmDialog>
+        )}
+        {refreshMetricsOpen && accountId && (
+          <ConfirmDialog
+            title={isKuaishou ? '获取快手评论数' : '刷新互动数据'}
+            busy={busy}
+            cancel={() => setRefreshMetricsOpen(false)}
+            confirmLabel={isKuaishou ? '开始获取' : '开始刷新'}
+            confirm={() => {
+              setRefreshMetricsOpen(false)
+              void perform(isKuaishou ? '获取快手评论数' : '刷新互动数据', () =>
+                call(window.mylike.invoke('collectionStart', { accountId, mode: 'refresh' }))
+              )
+            }}
+          >
+            {isKuaishou ? (
+              <p>
+                将分批查询本地喜欢/收藏作品的真实评论数（每批 5 条、约 0.6
+                秒一批，全部补齐可能需要十几分钟），可在“任务”页停止，进度会保存、再次点击可继续。快手没有公开任意作品的收藏数接口，未收藏作品的收藏数仍无法获取。
+              </p>
+            ) : (
+              <p>
+                只补齐缺少点赞数、评论数或收藏数的作品，已有互动数据的作品不会重复采集。缺失作品较多时可能需要较长时间；可在“任务”页停止，进度会保存，再次点击可继续。不会修改采集断点与点赞顺序。
               </p>
             )}
           </ConfirmDialog>

@@ -261,7 +261,7 @@ describe('persistent playback queues', () => {
     const old = new DatabaseSync(file)
     dropFavoriteExtensions(old)
     old.exec(
-      'DROP TABLE saved_cursors; DROP TABLE saved_jobs; DROP TABLE saved_tasks; DROP TABLE saved_members; DROP TABLE saved_folders; DROP TABLE saved_items; DROP TABLE unlike_items; DROP TABLE unlike_tasks; DROP TABLE playback_items; DROP TABLE playback_queues; ALTER TABLE accounts DROP COLUMN lastVerifiedAt; ALTER TABLE account_items DROP COLUMN platformSeen; PRAGMA user_version=3;'
+      'DROP TABLE saved_cursors; DROP TABLE saved_jobs; DROP TABLE saved_tasks; DROP TABLE saved_members; DROP TABLE saved_folders; DROP TABLE saved_items; DROP TABLE unlike_items; DROP TABLE unlike_tasks; DROP TABLE playback_items; DROP TABLE playback_queues; ALTER TABLE accounts DROP COLUMN lastVerifiedAt; ALTER TABLE account_items DROP COLUMN platformSeen; ALTER TABLE works DROP COLUMN likeCount; ALTER TABLE works DROP COLUMN commentCount; ALTER TABLE works DROP COLUMN collectCount; PRAGMA user_version=3;'
     )
     old.close()
     const upgraded = new Store(file)

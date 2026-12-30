@@ -86,7 +86,7 @@ it('retains published-year order and account boundaries when year discovery temp
   broken.mockRestore()
   expect(store.call('query', query)).toMatchObject({ total: 3, years: [2025, 2024, 2021] })
   expect(store.call('query', query).yearsUnavailable).toBeUndefined()
-  expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(7)
+  expect(db.prepare('PRAGMA user_version').get()?.user_version).toBe(8)
   expect(db.prepare('PRAGMA journal_mode').get()?.journal_mode).toBe('wal')
 })
 it('does not hide corrupt data or programming errors as an unavailable year selector', () => {

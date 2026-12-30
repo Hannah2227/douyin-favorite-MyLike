@@ -64,6 +64,7 @@ function createRouter(ctx) {
     unlikeItems: [],
     authentication: null,
     health: null,
+    metricsError: null,
     busy: false,
     // 运行记录：必须是统一版 RuntimeEvent 形状，否则「任务」页会整窗空白
     events: new RuntimeLog()
@@ -74,10 +75,13 @@ function createRouter(ctx) {
   // 否则重启后界面显示「采集喜欢」、计数归零，用户会以为又从第 1 页开始了。
   const TASKS_FILE = path.join(store.dir, 'tasks.json')
 
+  // 评论数刷新任务使用一个临时的 task 形状驱动全局进度条，不写入 tasks.json
+  let metricsTaskId = null
   function saveTasks() {
     try {
       const tmp = TASKS_FILE + '.tmp'
-      fs.writeFileSync(tmp, JSON.stringify({ collection: state.collection, favorites: state.favorites }))
+      const collection = metricsTaskId && state.collection?.id === metricsTaskId ? null : state.collection
+      fs.writeFileSync(tmp, JSON.stringify({ collection, favorites: state.favorites }))
       fs.renameSync(tmp, TASKS_FILE)
     } catch {}
   }
@@ -147,6 +151,17 @@ function createRouter(ctx) {
       collection: state.collection,
       collectionActivity: state.collectionActivity,
       unlike: state.unlike,
+      metricsError: state.metricsError,
+      metricsPending: store.items.reduce(
+        (count, it) =>
+          count +
+          ((it.liked !== false || it.collected) &&
+          typeof it.commentCount !== 'number' &&
+          !it.commentUnavailable
+            ? 1
+            : 0),
+        0
+      ),
       libraryRevision: prefs.libraryRevision,
       playback: player.state(),
       playbackPreferences: prefs.playbackPreferences,
@@ -174,6 +189,7 @@ function createRouter(ctx) {
       year: rawYear === 'unknown' ? 'unknown' : rawYear ? Number(rawYear) : null,
       month: input.month ? Number(input.month) : null,
       sort: input.sort || 'published',
+      order: input.order === 'asc' ? 'asc' : 'desc',
       source: input.source || 'likes',
       folderId: input.folderId || null
     }
@@ -203,20 +219,36 @@ function createRouter(ctx) {
     const previous = isFav ? state.favorites : state.collection
     // 从暂停/停止的同一个任务接着跑：阶段、游标、计数器都沿用
     const reuse = !!options.resume && previous && previous.status !== 'completed'
+    // history = 只做「向下采集」的历史阶段；top = 界面「更新顶部」只做纯 head 检查
+    const historyOnly = mode === 'history'
+    const topOnly = mode === 'top'
 
     let task
     if (reuse) {
       task = previous
     } else {
       task = isFav ? emptyFavorites(ACCOUNT_ID) : emptyCollection(ACCOUNT_ID, mode)
-      // 和抖音版一致：incremental 一定走 head；update 只要之前采过（有任务卡或有断点）就先做 head 检查，
-      // 只有真正的第一次采集（什么都没有）才从头部一路 backfill 到底。
+      // incremental/top = 头部检查；history = 历史断点；旧 update 保留两段式兼容
       const hasPrior = !!previous || !!savedBackfill
-      const head = mode === 'incremental' || (mode === 'update' && hasPrior)
+      const head = topOnly || (!historyOnly && (mode === 'incremental' || (mode === 'update' && hasPrior)))
       task.phase = head ? 'head' : 'backfill'
-      task.cursor =
-        mode === 'recheck' ? previous?.tailCursor || savedBackfill || '' : head ? '' : savedBackfill
-      task.backfillCursor = head && savedBackfill ? savedBackfill : null
+      task.cursor = historyOnly
+        ? savedBackfill
+        : mode === 'recheck'
+          ? previous?.tailCursor || savedBackfill || ''
+          : head
+            ? ''
+            : savedBackfill
+      task.backfillCursor =
+        historyOnly || topOnly || mode === 'incremental'
+          ? mode === 'incremental' && !topOnly
+            ? head && savedBackfill
+              ? savedBackfill
+              : null
+            : null
+          : head && savedBackfill
+            ? savedBackfill
+            : null
       task.tailCursor = null
       task.pages = 0
       task.received = 0
@@ -305,12 +337,13 @@ function createRouter(ctx) {
         else store.meta.lastCollectAt = now()
 
         if (res.reason === 'end-of-list') {
-          // 真的触底了：历史断点清空，末尾位置留作「复查末尾」的起点
+          // 真的触底了：历史断点清空并记 done 标记，末尾位置留作「复查末尾」的起点
           task.tailCursor = res.nextCursor || task.cursor || null
           task.phase = 'backfill'
           task.cursor = ''
           task.backfillCursor = null
           store.meta[cursorKey] = ''
+          store.meta[isFav ? 'favHistoryDone' : 'historyDone'] = true
         } else if (task.phase === 'backfill') {
           // 中断（暂停/停止/出错）一律保留断点，下次接着采
           store.meta[cursorKey] = res.nextCursor || task.cursor || startCursor || ''
@@ -345,6 +378,99 @@ function createRouter(ctx) {
       }
     })()
 
+    return task
+  }
+
+  // 获取快手喜欢/收藏作品的真实评论数（GraphQL visionCommentList 批量查询）
+  function startMetricsRefresh() {
+    if (state.busy || (state.collection && state.collection.status === 'running'))
+      throw new Error('已有任务在运行，请先停止当前任务。')
+    if (engine.busy) throw new Error('采集窗口正忙，请稍后再试。')
+    state.metricsError = null
+    const all = store.items.filter((it) => it.liked !== false || it.collected)
+    if (!all.length) throw new Error('本地还没有喜欢或收藏作品，请先采集。')
+    // 只补没尝试过的缺失项；平台明确没有返回的条目记为不可用，不再反复从头请求
+    const targets = all.filter((it) => typeof it.commentCount !== 'number' && !it.commentUnavailable)
+    // 已获取过评论数的条目作为对照：批量全为 null 时用它区分「这些作品不可用」与「未登录/被限流」
+    const controlId = store.items.find((it) => typeof it.commentCount === 'number')?.id || null
+    const task = emptyCollection(ACCOUNT_ID, 'full')
+    task.phase = 'backfill'
+    task.cursor = ''
+    task.added = 0
+    if (!targets.length) {
+      task.status = 'completed'
+      task.reason = '所有作品的评论数都已处理。'
+      state.collection = task
+      bump()
+      return task
+    }
+    state.collection = task
+    metricsTaskId = task.id
+    state.busy = true
+    let cancelled = false
+    state.stop = () => {
+      cancelled = true
+    }
+    bump()
+    const total = targets.length
+    // 快手 GraphQL 单次最多 5 个根查询（超过会报 max root selections: 5）
+    const BATCH = 5
+    let processed = task.received,
+      updated = 0
+    ;(async () => {
+      try {
+        for (let offset = 0; offset < total; offset += BATCH) {
+          if (cancelled || state.collection?.id !== task.id || state.collection.status !== 'running') break
+          const batch = targets.slice(offset, offset + BATCH).map((it) => it.id)
+          let counts = null
+          for (let attempt = 1; attempt <= 3 && counts === null; attempt += 1) {
+            try {
+              counts = await engine.fetchCommentCounts(batch)
+              if (Object.keys(counts).length === 0) {
+                // 整批 null 可能是限流/登录失效；若对照条目能取到，则本批确实是平台不返回评论数的作品
+                const probe =
+                  controlId && !batch.includes(controlId)
+                    ? await engine.fetchCommentCounts([controlId])
+                    : null
+                if (!probe || Object.keys(probe).length === 0)
+                  throw new Error('快手没有返回评论数（可能需要重新登录快手，或请求已被限制，请稍后再试）')
+              }
+            } catch (error) {
+              if (attempt === 3) throw error
+              counts = null
+              await new Promise((resolve) => setTimeout(resolve, 1500 * attempt))
+            }
+          }
+          if (cancelled) break
+          const fetched = counts || {}
+          updated += store.setCommentCounts(fetched)
+          // 平台对已删除/不可见/不支持评论的作品会返回 null：标记为已处理，避免每次点击都重复查这几十条
+          store.markCommentUnavailable(batch.filter((id) => typeof fetched[id] !== 'number'))
+          processed += batch.length
+          task.pages += 1
+          task.received = processed
+          task.added = updated
+          task.updatedAt = now()
+          prefs.bumpLibrary()
+          bump()
+          if (offset + BATCH < total) await new Promise((resolve) => setTimeout(resolve, 400))
+        }
+        if (state.collection?.id === task.id) {
+          task.updatedAt = now()
+          if (task.status === 'running') task.status = 'completed'
+        }
+      } catch (error) {
+        state.metricsError = '获取评论数中断：' + String((error && error.message) || error)
+        // 失败/限流时不把它留成普通采集任务，避免误点「向下采集」触发喜欢采集
+        if (state.collection?.id === task.id) state.collection = null
+      } finally {
+        if (state.collection?.id === task.id) state.collection = null
+        if (metricsTaskId === task.id) metricsTaskId = null
+        state.busy = false
+        state.stop = null
+        bump()
+      }
+    })()
     return task
   }
 
@@ -404,9 +530,33 @@ function createRouter(ctx) {
       return { removed }
     },
 
-    media: ({ workId }) => {
+    media: async ({ workId }) => {
       const item = store.byId.get(workId)
       if (!item) throw new Error('本地没有这条记录')
+      if (item.kind !== 'video') return toMedia(item)
+      // 每次取播放地址都刷新 manifest：旧采集的 CDN 域名可能已无法解析；
+      // 刷新失败或超时则回退到本地地址，保证离线/接口异常时仍有兜底
+      try {
+        const fresh = await engine.fetchVideoSources(workId)
+        if (fresh.length) {
+          if (item.videoUrl !== fresh[0]) {
+            const hostOf = (url) => {
+              try {
+                return new URL(url).hostname
+              } catch {
+                return ''
+              }
+            }
+            const oldHost = hostOf(item.videoUrl)
+            item.videoUrl = fresh[0]
+            // 节点域名变化时落盘一次即可；不要每次播放都重写 13MB 的 items.json
+            if (hostOf(fresh[0]) !== oldHost) store.save()
+          }
+          return toMedia(item, fresh)
+        }
+      } catch {
+        // fall through to stored URL
+      }
       return toMedia(item)
     },
 
@@ -456,25 +606,42 @@ function createRouter(ctx) {
         saveTasks()
         return null
       }
+      const cursorKey = feed === 'favorites' ? 'favResumeCursor' : 'resumeCursor'
+      const isFav = feed === 'favorites'
       if (action === 'top') {
-        void runCollection('incremental', feed)
+        // 更新顶部：只从最新头部检查新增，撞到整页已收录就结束；绝不转入历史回补
+        void runCollection('top', feed)
         return null
       }
-      if (previous && previous.status !== 'completed' && previous.status !== 'stopped') {
-        void runCollection(previous.mode || 'update', feed, { resume: true })
+      // 向下采集：只看历史游标。若上一张卡是「更新顶部」或已停止的 top，也不能拿它去 resume 顶部。
+      const savedCursor = store.meta[cursorKey] || ''
+      if (savedCursor) {
+        void runCollection('history', feed)
         return null
       }
-      if (previous && previous.status === 'stopped' && previous.errorCode) {
-        void runCollection(previous.mode || 'update', feed, { resume: true })
+      if (store.meta[isFav ? 'favHistoryDone' : 'historyDone']) {
+        // 历史已经确认翻过底：不做无意义的向下重扫，也不顺带更新顶部
+        const task = isFav ? emptyFavorites(ACCOUNT_ID) : emptyCollection(ACCOUNT_ID, 'history')
+        task.phase = 'backfill'
+        task.status = 'completed'
+        task.reason = '历史已经采集到底；如需新作品请点击「更新顶部」。'
+        task.tailCursor = previous?.tailCursor || null
+        task.updatedAt = now()
+        if (isFav) state.favorites = task
+        else state.collection = task
+        saveTasks()
+        bump()
         return null
       }
-      void runCollection('update', feed)
+      // 从未建过历史游标（全新首次点向下采集）：从第一页开始一路往后翻
+      void runCollection('history', feed)
       return null
     },
 
     collectionStart: ({ mode }) => {
       const wanted = mode || 'update'
-      if (wanted === 'like-order') throw new Error('快手版暂不支持补齐点赞顺序。')
+      // 新版渲染层的「刷新互动数据」入口：快手用它批量补真实评论数（兼容旧 like-order 调用）
+      if (wanted === 'like-order' || wanted === 'refresh') return startMetricsRefresh()
       const previous = state.collection
       // 与抖音版一致：update 遇到没跑完的任务等同「继续」
       if (wanted === 'update' && previous && previous.status !== 'completed') {

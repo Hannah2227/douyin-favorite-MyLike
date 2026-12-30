@@ -18,6 +18,7 @@ export const MAX_LIBRARY_YEAR = 2200
 export const idSchema = z.string().uuid()
 export const workIdSchema = z.string().regex(/^\d{1,30}$/)
 export type MobileLibrarySource = 'likes' | 'favorites'
+export type SortOrder = 'asc' | 'desc'
 export const filterSchema = z.object({
   accountId: idSchema,
   search: z.string().max(200).default(''),
@@ -29,7 +30,11 @@ export const filterSchema = z.object({
     .nullable()
     .default(null),
   month: z.number().int().min(1).max(12).nullable().default(null),
-  sort: z.enum(['published', 'collected', 'liked']).default('published'),
+  sort: z
+    .enum(['published', 'collected', 'liked', 'likeCount', 'commentCount', 'collectCount'])
+    .default('published'),
+  /** 排序方向：默认 desc（数值从大到小 / 时间从新到旧，界面显示「正序」）；asc 为相反顺序（界面显示「倒序」）。缺失计数始终排在最后 */
+  order: z.enum(['asc', 'desc']).optional(),
   source: z.enum(['likes', 'favorites', 'all', 'local']).optional(),
   folderId: workIdSchema.nullable().optional()
 })
@@ -53,7 +58,10 @@ const queueSourceSchema = z.discriminatedUnion('type', [
     type: z.literal('ids'),
     source: z.enum(['likes', 'favorites', 'local']).optional(),
     ids: z.array(workIdSchema).min(1).max(100000),
-    sort: z.enum(['published', 'collected', 'liked']).default('published')
+    sort: z
+      .enum(['published', 'collected', 'liked', 'likeCount', 'commentCount', 'collectCount'])
+      .default('published'),
+    order: z.enum(['asc', 'desc']).optional()
   })
 ])
 const publicationMonthSchema = z
@@ -86,7 +94,7 @@ export const commands = {
   collectPage: z.object({ accountId: idSchema, continue: z.boolean() }),
   collectionStart: z.object({
     accountId: idSchema,
-    mode: z.enum(['update', 'incremental', 'recheck', 'like-order'])
+    mode: z.enum(['update', 'incremental', 'recheck', 'like-order', 'refresh', 'history'])
   }),
   runtimeEvents: z.object({ accountId: idSchema }),
   favoritesStart: z.object({ accountId: idSchema, mode: z.enum(['sync', 'update']).optional() }),
@@ -271,6 +279,12 @@ export interface Work {
   coverUrl: string | null
   mediaType: 'video' | 'gallery'
   isLive: boolean
+  /** 点赞数（抖音取 statistics.digg_count；快手取 photo.likeCount）。未采集到或平台未返回时不出现 */
+  likeCount?: number
+  /** 评论数（抖音取 statistics.comment_count；快手点赞列表暂不返回该字段） */
+  commentCount?: number
+  /** 收藏数（抖音取 statistics.collect_count；快手取 photo.collectCount） */
+  collectCount?: number
 }
 export interface Media {
   work: Work
@@ -286,6 +300,8 @@ export interface LibraryPage {
   years: number[]
   yearsUnavailable?: boolean
   unrankedLikes?: number
+  /** 当前筛选与排序指标下缺少该互动计数的作品总数（仅计数排序时返回） */
+  missingMetrics?: number
 }
 export interface LibraryOverview {
   metadataBytes: number
@@ -311,12 +327,18 @@ export type EngineStatus = 'stopped' | 'starting' | 'ready' | 'visible' | 'faile
 export interface CollectionTask {
   id: string
   accountId: string
-  mode: 'update' | 'full' | 'incremental' | 'recheck'
+  mode: 'update' | 'full' | 'order' | 'incremental' | 'recheck' | 'refresh' | 'history'
   phase: 'head' | 'backfill'
   status: 'running' | 'paused' | 'stopped' | 'completed'
   cursor: string
   backfillCursor: string | null
   tailCursor?: string | null
+  /** order/full 任务快照附带：当前未补齐点赞顺序的作品数 */
+  unrankedLikes?: number
+  /** 刷新互动数据（refresh）任务快照附带：待处理总数 / 剩余未处理数 / 已跳过数 */
+  refreshTotal?: number
+  refreshRemaining?: number
+  refreshSkipped?: number
   pages: number
   received: number
   added: number
@@ -351,6 +373,10 @@ export interface UnlikeItem {
   errorCode: string | null
 }
 export interface Snapshot {
+  /** 快手：尚未尝试获取评论数的条目数量（0 表示已全部处理，隐藏获取入口） */
+  metricsPending?: number
+  /** 快手：最近一次获取评论数失败的原因（成功或未开始时为 null） */
+  metricsError?: string | null
   /** 当前激活的平台（由统一主进程在返回前补齐） */
   platform: PlatformId
   health?: HealthSnapshot | null

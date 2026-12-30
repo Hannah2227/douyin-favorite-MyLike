@@ -41,6 +41,7 @@ export function useLibrary(
     }))
   }
   const { search, mediaType: type, year, month, sort, folderId } = raw
+  const order = raw.order ?? 'desc'
   const visible = shown && (source !== 'local' || !!folderId)
   const filter = {
     ...raw,
@@ -331,6 +332,8 @@ export function useLibrary(
     setMonth: (value: Filter['month']) => update({ month: value }),
     sort,
     setSort: (value: Filter['sort']) => update({ sort: value }),
+    order,
+    setOrder: (value: Filter['order']) => update({ order: value === 'asc' ? 'asc' : 'desc' }),
     folderId,
     setFolderId: (value: string | null) =>
       update({ folderId: value, author: undefined, year: null, month: null }),
@@ -354,6 +357,7 @@ export function useLibrary(
       update({
         ...reset,
         ...target,
+        order: 'desc' as const,
         ...(!('author' in target) ? { sort: 'published' as const } : {})
       })
       setPosition({ scope: key, number: 1 })

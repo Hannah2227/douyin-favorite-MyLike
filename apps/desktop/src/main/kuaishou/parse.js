@@ -38,6 +38,9 @@ function parseFeed(feed) {
     likeCount: p.likeCount || 0,
     viewCount: p.viewCount || 0,
     collectCount: p.collectCount || 0,
+    ...(typeof p.commentCount === 'number' && Number.isFinite(p.commentCount) && p.commentCount >= 0
+      ? { commentCount: Math.trunc(p.commentCount) }
+      : {}),
     expTag: p.expTag || '',
     liked: p.liked !== false,
     collectedAt: Date.now()

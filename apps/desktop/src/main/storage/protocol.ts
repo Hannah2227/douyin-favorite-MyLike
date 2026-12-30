@@ -66,7 +66,19 @@ export interface Inputs {
   setting: { key: 'activeAccount' | 'theme'; value?: string }
   checkpoint: { accountId: string }
   collection: { accountId: string }
-  startCollection: { accountId: string; id: string; mode: CollectionTask['mode'] }
+  startCollection: { accountId: string; id: string; mode: CollectionTask['mode']; headOnly?: boolean }
+  fillUnrankedLikedOrder: { accountId: string; id?: string }
+  refreshMetricsNext: { accountId: string; taskId: string }
+  refreshMetricsSave: {
+    accountId: string
+    taskId: string
+    workId: string
+    likeCount?: number
+    commentCount?: number
+    collectCount?: number
+    skipped?: boolean
+  }
+  refreshMetricsFinish: { accountId: string; taskId: string }
   updateCollection: {
     mode?: 'update'
     accountId: string
@@ -96,6 +108,13 @@ export interface Inputs {
   }
   query: Query
   workCover: { accountId: string; workId: string; coverUrl: string }
+  workMetrics: {
+    accountId: string
+    workId: string
+    likeCount?: number
+    commentCount?: number
+    collectCount?: number
+  }
   mobileLibraryExport: { accountId: string; source?: MobileLibrarySource }
   libraryOverview: { accountId: string }
   matchingIds: Filter & { excludeIds?: string[]; selectedIds?: string[] }
@@ -184,11 +203,16 @@ export interface Replies {
   checkpoint: { cursor: string; hasMore: boolean } | null
   collection: CollectionTask | null
   startCollection: CollectionTask
+  fillUnrankedLikedOrder: { filled: number }
+  refreshMetricsNext: { workId: string | null }
+  refreshMetricsSave: CollectionTask
+  refreshMetricsFinish: CollectionTask
   updateCollection: CollectionTask
   saveCollectionPage: CollectionTask
   savePage: PageResult & { previouslyCollected: number }
   query: LibraryPage
   workCover: { url: string | null; updated: boolean }
+  workMetrics: { updated: boolean }
   mobileLibraryExport: { text: string; count: number }
   libraryOverview: Omit<LibraryOverview, 'metadataBytes'>
   matchingIds: string[]
