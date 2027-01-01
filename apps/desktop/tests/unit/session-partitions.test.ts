@@ -6,9 +6,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { finishPartitionRemovals, schedulePartitionRemoval } from '../../src/main/session-partitions'
 
 const roots: string[] = []
-function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'mylike-partitions-'))
-  roots.push(root)
+function fixture(profile?: string) {
+  const root = profile ?? mkdtempSync(join(tmpdir(), 'mylike-partitions-'))
+  if (profile) mkdirSync(root)
+  else roots.push(root)
   const folder = join(root, 'Partitions')
   mkdirSync(folder)
   const partition = (id: string) => join(folder, 'mylike-' + id)
@@ -39,6 +40,27 @@ it('removes only marked profiles after committed deletion and cancels a rolled b
   for (const id of [live, unknown, 'ui'])
     expect(existsSync(join(partition(id), 'Network', 'test'))).toBe(true)
   for (const id of [live, removed]) expect(existsSync(marker(id))).toBe(false)
+})
+
+it('rejects a redirected ancestor even when the profile and partition are ordinary directories', async () => {
+  const { root: other } = fixture()
+  const { root: parent } = fixture()
+  const { root, partition, marker } = fixture(join(parent, 'profile'))
+  const id = randomUUID()
+  mkdirSync(partition(id))
+  const link = join(other, 'redirect')
+  symlinkSync(parent, link, 'junction')
+  try {
+    const redirected = join(link, 'profile')
+    await expect(schedulePartitionRemoval(redirected, id)).rejects.toThrow('Unexpected session directory')
+    expect(existsSync(marker(id))).toBe(false)
+    await schedulePartitionRemoval(root, id)
+    expect(await finishPartitionRemovals(redirected, async () => [])).toBe(false)
+    expect(existsSync(partition(id))).toBe(true)
+    expect(existsSync(marker(id))).toBe(true)
+  } finally {
+    unlinkSync(link)
+  }
 })
 
 it('defers cleanup when ownership cannot be checked and refuses redirected partitions', async () => {

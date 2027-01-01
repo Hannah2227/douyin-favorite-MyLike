@@ -1,14 +1,29 @@
 import { lstat, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
-import { join, relative } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { idSchema } from '../shared/library-schema'
 
 const pending = '.mylike-purge-'
 
+// Windows can expand an 8.3 alias in TEMP or the profile path. Only allow
+// that difference above Partitions, never a redirected ancestor or child.
+async function matchesProfile(root: string, path: string): Promise<boolean> {
+  const actual = await realpath(path)
+  if (relative(path, actual) === '') return true
+  if (process.platform !== 'win32') return false
+  const canonical = await realpath(root)
+  if (relative(join(canonical, relative(root, path)), actual) !== '') return false
+  for (let parent = resolve(root); parent !== dirname(parent); parent = dirname(parent)) {
+    const info = await lstat(parent)
+    if (!info.isDirectory() || info.isSymbolicLink()) return false
+  }
+  return true
+}
+
 // Only operate on direct, ordinary directories in the selected profile.
-async function directory(path: string): Promise<boolean> {
+async function directory(root: string, path: string): Promise<boolean> {
   try {
     const info = await lstat(path)
-    if (!info.isDirectory() || info.isSymbolicLink() || relative(path, await realpath(path)) !== '')
+    if (!info.isDirectory() || info.isSymbolicLink() || !(await matchesProfile(root, path)))
       throw new Error('Unexpected session directory')
     return true
   } catch (error) {
@@ -22,7 +37,7 @@ function partitionPath(root: string, id: string): string {
 }
 
 export async function hasAccountPartition(root: string, id: string): Promise<boolean> {
-  return (await directory(join(root, 'Partitions'))) && directory(partitionPath(root, id))
+  return (await directory(root, join(root, 'Partitions'))) && directory(root, partitionPath(root, id))
 }
 
 // Electron can keep a persistent Session open until process exit. Record intent
@@ -43,7 +58,7 @@ export async function finishPartitionRemovals(
 ): Promise<boolean> {
   const folder = join(root, 'Partitions')
   try {
-    if (!(await directory(folder))) return true
+    if (!(await directory(root, folder))) return true
     const ids = (await readdir(folder, { withFileTypes: true }))
       .filter((entry) => entry.isFile() && entry.name.startsWith(pending))
       .map((entry) => entry.name.slice(pending.length))
